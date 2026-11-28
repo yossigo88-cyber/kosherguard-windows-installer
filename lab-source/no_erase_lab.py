@@ -34,10 +34,15 @@ from uuid import uuid4
 
 import usb_engine as usb
 
-LAB_VERSION = 'ios16-no-erase-lab-2'
+LAB_VERSION = 'ios16-no-erase-lab-3'
 TARGET_IOS_VERSION = '16.7.16'
 TARGET_IOS_TUPLE = (16, 7, 16)
-TARGET_DEVICE_NOTE = 'iPhone 8, iOS 16.7.16'
+ALLOWED_IPHONE8_MODELS = ('iPhone10,1', 'iPhone10,4')
+ALLOWED_IPHONE8_MODEL_NAMES = {
+    'iPhone10,1': 'iPhone 8 (Global)',
+    'iPhone10,4': 'iPhone 8 (GSM)',
+}
+TARGET_DEVICE_NOTE = 'iPhone 8 (iPhone10,1 / iPhone10,4), iOS 16.7.16'
 
 # Case identifiers
 CASE_1_UNSUPERVISED = 'case1_unsupervised'
@@ -177,6 +182,116 @@ def check_ios_version(version_str: str | None) -> dict:
             'other iOS 16 releases, and iOS 17–26).'
         ),
     }
+
+
+def check_device_model(model_identifier: str | None) -> dict:
+    """Strictly validate device ProductType: live mode permits ONLY iPhone 8 (iPhone10,1 / iPhone10,4)."""
+    if not isinstance(model_identifier, str) or not model_identifier.strip():
+        return {
+            'ok': False,
+            'tier': 'unreadable',
+            'model_id': '',
+            'model_name': None,
+            'allowed_models': list(ALLOWED_IPHONE8_MODELS),
+            'message': (
+                f'Could not read device hardware model identifier ({model_identifier!r}). '
+                f'Live mode permits ONLY iPhone 8 ({", ".join(ALLOWED_IPHONE8_MODELS)}) and refuses all other models.'
+            ),
+        }
+    clean = model_identifier.strip()
+    if clean in ALLOWED_IPHONE8_MODELS:
+        mname = ALLOWED_IPHONE8_MODEL_NAMES[clean]
+        return {
+            'ok': True,
+            'tier': 'target_iphone8',
+            'model_id': clean,
+            'model_name': mname,
+            'allowed_models': list(ALLOWED_IPHONE8_MODELS),
+            'message': (
+                f'Device model {clean} ({mname}) matches the allowed iPhone 8 '
+                f'hardware identifiers ({", ".join(ALLOWED_IPHONE8_MODELS)}).'
+            ),
+        }
+    return {
+        'ok': False,
+        'tier': 'unsupported_device_model',
+        'model_id': clean,
+        'model_name': None,
+        'allowed_models': list(ALLOWED_IPHONE8_MODELS),
+        'message': (
+            f'Device model {clean!r} is REFUSED: this Experimental LAB permits ONLY iPhone 8 '
+            f'hardware identifiers ({", ".join(ALLOWED_IPHONE8_MODELS)}). '
+            'Live mode refuses every other model (including iPhone 8 Plus, iPhone X, other iPhones, iPads, and display-only names).'
+        ),
+    }
+
+
+def extract_device_model_identifier(info: dict | None, dev: Any = None) -> tuple[str | None, str]:
+    """Extract hardware ProductType identifier from USB info and/or live lockdown all_values.
+
+    Returns (model_id, mismatch_error). Prefers explicit hardware ProductType fields
+    (lockdown all_values['ProductType'], info['hw']['product'], info['ProductType'],
+    info['product_type']) over display-only info['model'], and fails closed if USB
+    lockdown and info disagree.
+    """
+    info_pt: str | None = None
+    display_fallback: str | None = None
+    if isinstance(info, dict):
+        hw = info.get('hw')
+        if isinstance(hw, dict):
+            raw_hw = hw.get('product')
+            if isinstance(raw_hw, str) and raw_hw.strip():
+                info_pt = raw_hw.strip()
+        if info_pt is None:
+            for key in ('ProductType', 'product_type'):
+                raw = info.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    info_pt = raw.strip()
+                    break
+        raw_model = info.get('model')
+        if isinstance(raw_model, str) and raw_model.strip():
+            display_fallback = raw_model.strip()
+
+    dev_pt: str | None = None
+    if dev is not None:
+        client = getattr(dev, 'client', None)
+        all_vals = getattr(client, 'all_values', None) if client is not None else None
+        if isinstance(all_vals, dict):
+            raw_av = all_vals.get('ProductType')
+            if isinstance(raw_av, str) and raw_av.strip():
+                dev_pt = raw_av.strip()
+        if dev_pt is None:
+            dev_hw = getattr(dev, 'hw', None)
+            if isinstance(dev_hw, dict):
+                raw_dhw = dev_hw.get('product')
+                if isinstance(raw_dhw, str) and raw_dhw.strip():
+                    dev_pt = raw_dhw.strip()
+
+    if dev_pt and info_pt and dev_pt != info_pt:
+        return (
+            dev_pt,
+            f'Device model identifier mismatch: USB lockdown reports {dev_pt!r} while device info reports {info_pt!r}.',
+        )
+    if dev_pt:
+        return dev_pt, ''
+    if info_pt:
+        return info_pt, ''
+    return display_fallback, ''
+
+
+def check_device_model_from_info(info: dict | None, dev: Any = None) -> dict:
+    """Validate connected device model from USB info dict and optional live device handle."""
+    model_id, mismatch = extract_device_model_identifier(info, dev=dev)
+    if mismatch:
+        return {
+            'ok': False,
+            'tier': 'model_mismatch',
+            'model_id': model_id or '',
+            'model_name': None,
+            'allowed_models': list(ALLOWED_IPHONE8_MODELS),
+            'message': f'Device model check REFUSED: {mismatch}',
+        }
+    return check_device_model(model_id)
 
 
 # ---------------------------------------------------------------------------
@@ -648,20 +763,71 @@ def verify_seed_backup(
 # 5. Profile & cloud-config inspection (distinguishing Case 1 vs Case 2)
 # ---------------------------------------------------------------------------
 
+_HEX_FP_RE = re.compile(r'^[0-9a-fA-F]{16,64}$')
+
+
+def _is_valid_fingerprint(fp: Any) -> bool:
+    return isinstance(fp, str) and bool(_HEX_FP_RE.fullmatch(fp.strip()))
+
+
+def _extract_validated_cert_fingerprints(raw_certs: Any) -> tuple[bool, list[str], str]:
+    """Strictly validate SupervisorHostCertificates entries as parseable DER X.509 certificates.
+
+    Returns (ok, sha256_fingerprints, error_reason). Rejects missing, non-list, empty,
+    non-bytes, empty-bytes, or unparseable certificate data.
+    """
+    if not isinstance(raw_certs, list) or len(raw_certs) == 0:
+        return False, [], 'SupervisorHostCertificates is missing, not a list, or empty.'
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    fps: list[str] = []
+    for idx, item in enumerate(raw_certs):
+        if not isinstance(item, (bytes, bytearray, memoryview)):
+            return (
+                False,
+                [],
+                f'SupervisorHostCertificates[{idx}] is not raw certificate bytes ({type(item).__name__}).',
+            )
+        raw_bytes = bytes(item)
+        if not raw_bytes:
+            return False, [], f'SupervisorHostCertificates[{idx}] is empty.'
+        try:
+            cert = x509.load_der_x509_certificate(raw_bytes)
+            der_bytes = cert.public_bytes(Encoding.DER)
+        except Exception as exc:
+            return (
+                False,
+                [],
+                f'SupervisorHostCertificates[{idx}] is not a valid DER X.509 certificate ({type(exc).__name__}).',
+            )
+        fp = hashlib.sha256(der_bytes).hexdigest()
+        if fp not in fps:
+            fps.append(fp)
+    if not fps:
+        return False, [], 'SupervisorHostCertificates yielded no valid certificate fingerprints.'
+    return True, fps, ''
+
+
 def _cert_fingerprints(cfg: dict | None) -> list[str]:
     if not isinstance(cfg, dict):
         return []
-    fps = []
-    for raw in cfg.get('SupervisorHostCertificates') or []:
-        try:
-            fps.append(hashlib.sha256(bytes(raw)).hexdigest()[:16])
-        except Exception:
-            pass
-    return fps
+    ok, fps, _ = _extract_validated_cert_fingerprints(cfg.get('SupervisorHostCertificates'))
+    return fps if ok else []
 
 
-def validate_cloud_configuration(cloud_cfg: Any, error: str = '') -> tuple[bool, str]:
-    """Verify get_cloud_configuration() returned usable cloud-configuration data."""
+def validate_cloud_configuration(
+    cloud_cfg: Any,
+    error: str = '',
+    require_supervised: bool = False,
+) -> tuple[bool, str]:
+    """Verify get_cloud_configuration() returned usable cloud-configuration data.
+
+    For Case 2 (require_supervised=True) — and whenever IsSupervised is True — strictly requires:
+      - IsSupervised is strictly boolean True
+      - OrganizationName is present, a string, and non-empty after strip()
+      - SupervisorHostCertificates is a non-empty list of valid parseable DER X.509 certificates
+    """
     if error:
         return False, f'get_cloud_configuration() failed: {error}'
     if cloud_cfg is None:
@@ -670,9 +836,58 @@ def validate_cloud_configuration(cloud_cfg: Any, error: str = '') -> tuple[bool,
         return False, f'get_cloud_configuration() returned unusable non-dict ({type(cloud_cfg).__name__}).'
     if not cloud_cfg:
         return False, 'get_cloud_configuration() returned an empty dictionary.'
-    if not isinstance(cloud_cfg.get('IsSupervised'), bool):
-        return False, 'get_cloud_configuration() returned unusable data (missing boolean IsSupervised field).'
+    is_sup = cloud_cfg.get('IsSupervised')
+    if not isinstance(is_sup, bool):
+        return False, f'get_cloud_configuration() IsSupervised must be a boolean (got {type(is_sup).__name__}).'
+    if require_supervised and is_sup is not True:
+        return False, f'get_cloud_configuration() IsSupervised must be strictly True for Case 2 (got {is_sup!r}).'
+    if require_supervised or is_sup is True:
+        org = cloud_cfg.get('OrganizationName')
+        if not isinstance(org, str) or not org.strip():
+            return False, 'get_cloud_configuration() OrganizationName is missing, non-string, or empty.'
+        certs_ok, _, certs_err = _extract_validated_cert_fingerprints(cloud_cfg.get('SupervisorHostCertificates'))
+        if not certs_ok:
+            return False, f'get_cloud_configuration() {certs_err}'
     return True, ''
+
+
+def validate_case2_before_cloud(
+    before_cloud: Any,
+    require_valid_flag: bool = True,
+) -> tuple[bool, str, str | None, list[str]]:
+    """Verify recorded Case 2 pre-write supervision metadata (org + valid cert fingerprints)."""
+    if not isinstance(before_cloud, dict):
+        return False, 'Missing before_cloud supervision metadata dictionary.', None, []
+    if require_valid_flag and before_cloud.get('valid') is not True:
+        reason = before_cloud.get('error') or 'before_cloud.valid is not True'
+        return False, f'Invalid before_cloud metadata ({reason}).', None, []
+    if not require_valid_flag and 'valid' in before_cloud and before_cloud.get('valid') is not True:
+        reason = before_cloud.get('error') or 'before_cloud.valid is not True'
+        return False, f'Invalid before_cloud metadata ({reason}).', None, []
+    if before_cloud.get('IsSupervised') is not True:
+        return False, 'before_cloud IsSupervised must be strictly True for Case 2.', None, []
+    org = before_cloud.get('OrganizationName')
+    if not isinstance(org, str) or not org.strip():
+        return False, 'before_cloud OrganizationName is missing or empty for Case 2.', None, []
+    prev_org = before_cloud.get('previous_org')
+    if prev_org is not None and (not isinstance(prev_org, str) or prev_org.strip() != org.strip()):
+        return False, 'before_cloud previous_org does not match OrganizationName.', None, []
+
+    raw_prev_fps = before_cloud.get('previous_cert_fingerprints')
+    raw_cert_fps = before_cloud.get('cert_fingerprints')
+    if raw_prev_fps is not None:
+        if not isinstance(raw_prev_fps, list) or not raw_prev_fps or not all(_is_valid_fingerprint(x) for x in raw_prev_fps):
+            return False, 'before_cloud previous_cert_fingerprints is empty or contains invalid fingerprints.', None, []
+        fps = [x.strip().lower() for x in raw_prev_fps]
+        if raw_cert_fps is not None:
+            if not isinstance(raw_cert_fps, list) or [str(x).strip().lower() for x in raw_cert_fps] != fps:
+                return False, 'before_cloud cert_fingerprints does not match previous_cert_fingerprints.', None, []
+    else:
+        if not isinstance(raw_cert_fps, list) or not raw_cert_fps or not all(_is_valid_fingerprint(x) for x in raw_cert_fps):
+            return False, 'before_cloud cert_fingerprints is missing, empty, or contains invalid fingerprints.', None, []
+        fps = [x.strip().lower() for x in raw_cert_fps]
+
+    return True, '', org.strip(), fps
 
 
 def _invalid_profile_summary(reason: str) -> dict:
@@ -881,11 +1096,16 @@ def evaluate_preflight(
     cert_matches_pc: bool | None,
     cloud_cfg_error: str = '',
     profile_list_error: str = '',
+    device_model_check: dict | None = None,
 ) -> dict:
     """Pure preflight analyzer returning structured blockers, warnings, and Case 1 vs Case 2 plan."""
     version_check = check_ios_version(info.get('ios'))
+    model_check = device_model_check if device_model_check is not None else check_device_model_from_info(info)
     prof_summary = inspect_installed_profiles(profile_list, error=profile_list_error)
-    cloud_valid, cloud_invalid_reason = validate_cloud_configuration(cloud_cfg, error=cloud_cfg_error)
+    is_supervised_device = info.get('supervised') is True
+    cloud_valid, cloud_invalid_reason = validate_cloud_configuration(
+        cloud_cfg, error=cloud_cfg_error, require_supervised=is_supervised_device
+    )
     case_info = classify_case(info.get('supervised'), cloud_cfg if cloud_valid else None, cert_matches_pc, prof_summary)
 
     blockers: list[str] = []
@@ -893,6 +1113,9 @@ def evaluate_preflight(
 
     if case_info['case'] == CASE_UNKNOWN:
         blockers.append('Supervision status could not be confirmed. Stop and inspect the phone first.')
+
+    if not model_check['ok']:
+        blockers.append(model_check['message'])
 
     if not version_check['ok']:
         blockers.append(version_check['message'])
@@ -1006,15 +1229,23 @@ def evaluate_preflight(
             'A full verified local safety backup with a real extracted device BackupKeyBag is mandatory before writing the partial seed.'
         )
 
+    recorded_org = (
+        cloud_cfg.get('OrganizationName').strip()
+        if (cloud_valid and isinstance(cloud_cfg.get('OrganizationName'), str) and cloud_cfg.get('OrganizationName').strip())
+        else None
+    )
+    recorded_fps = _cert_fingerprints(cloud_cfg) if cloud_valid else []
     before_cloud = {
         'valid': cloud_valid,
         'error': cloud_invalid_reason,
         'IsSupervised': cloud_cfg.get('IsSupervised') if cloud_valid else None,
-        'OrganizationName': cloud_cfg.get('OrganizationName') if cloud_valid else None,
+        'OrganizationName': recorded_org,
+        'previous_org': recorded_org if (cloud_valid and is_supervised_device) else None,
         'ConfigurationSource': cloud_cfg.get('ConfigurationSource') if cloud_valid else None,
         'AllowPairing': cloud_cfg.get('AllowPairing') if cloud_valid else None,
         'IsMDMUnremovable': cloud_cfg.get('IsMDMUnremovable') if cloud_valid else None,
-        'cert_fingerprints': _cert_fingerprints(cloud_cfg) if cloud_valid else [],
+        'cert_fingerprints': list(recorded_fps),
+        'previous_cert_fingerprints': list(recorded_fps) if (cloud_valid and is_supervised_device) else [],
         'cert_matches_this_pc': cert_matches_pc if cloud_valid else None,
     }
 
@@ -1022,6 +1253,7 @@ def evaluate_preflight(
         'can_proceed': len(blockers) == 0,
         'case': case_info['case'],
         'case_info': case_info,
+        'device_model': model_check,
         'ios': version_check,
         'find_my_enabled': find_my_enabled,
         'encrypted': bool(pf.get('encrypted', False)),
@@ -1090,6 +1322,7 @@ async def run_lab_preflight(dev, info: dict) -> dict:
     if isinstance(cloud_cfg, dict) and id_path.exists():
         cert_matches = usb._cert_matches(cloud_cfg, id_path)
 
+    model_check = check_device_model_from_info(info, dev=dev)
     return evaluate_preflight(
         info=info,
         pf=pf,
@@ -1101,6 +1334,7 @@ async def run_lab_preflight(dev, info: dict) -> dict:
         cert_matches_pc=cert_matches,
         cloud_cfg_error=cloud_cfg_error,
         profile_list_error=profile_list_error,
+        device_model_check=model_check,
     )
 
 
@@ -1215,16 +1449,14 @@ async def verify_post_restore(
     after_is_sup = isinstance(after_cfg, dict) and after_cfg.get('IsSupervised') is True
     after_org = after_cfg.get('OrganizationName') if isinstance(after_cfg, dict) else None
     cert_matches = usb._cert_matches(after_cfg, key_path) if isinstance(after_cfg, dict) else False
-    after_fps = _cert_fingerprints(after_cfg)
-    before_fps = list((before_cloud or {}).get('cert_fingerprints') or [])
-    before_org = (before_cloud or {}).get('OrganizationName')
+    after_certs_ok, after_fps, after_certs_err = (
+        _extract_validated_cert_fingerprints(after_cfg.get('SupervisorHostCertificates'))
+        if isinstance(after_cfg, dict)
+        else (False, [], 'Missing post-restore cloud configuration.')
+    )
     prof_summary = inspect_installed_profiles(after_profiles, error=after_profiles_error)
 
     org_is_kg = after_org == expected_org
-    # Specifically check whether any BEFORE fingerprint that wasn't already ours is still lingering
-    lingering_old_certs = [fp for fp in before_fps if fp in after_fps] if not (before_cloud or {}).get('cert_matches_this_pc') else []
-    old_certs_removed = len(lingering_old_certs) == 0
-
     checks = {
         'lockdown_supervised': bool(lockdown_supervised),
         'cloud_is_supervised': bool(after_is_sup),
@@ -1233,18 +1465,49 @@ async def verify_post_restore(
         'escalate_accepted': bool(escalate_ok),
         'escalate_error': escalate_error,
     }
-    if case == CASE_2_REPLACE_EXISTING:
-        checks['previous_org'] = before_org
-        checks['previous_org_replaced'] = bool(org_is_kg and (before_org != expected_org or not (before_cloud or {}).get('cert_matches_this_pc')))
-        checks['previous_certs_removed'] = bool(old_certs_removed)
-        checks['lingering_old_certs'] = lingering_old_certs
 
     if case == CASE_2_REPLACE_EXISTING:
+        bc_ok, bc_err, before_org, before_fps = validate_case2_before_cloud(before_cloud, require_valid_flag=False)
+        previous_org_recorded = bool(before_org)
+        previous_certs_recorded = bool(bc_ok and before_fps)
+        lingering_old_certs: list[str] = []
+        previous_certs_error = ''
+        if not previous_certs_recorded:
+            old_certs_removed = False
+            previous_certs_error = (
+                'Cannot verify old certificates were removed because no valid original '
+                f'SupervisorHostCertificates fingerprints were recorded before restore ({bc_err}).'
+            )
+        elif not after_certs_ok:
+            old_certs_removed = False
+            previous_certs_error = f'Post-restore SupervisorHostCertificates invalid/unreadable ({after_certs_err}).'
+        else:
+            if not (before_cloud or {}).get('cert_matches_this_pc'):
+                lingering_old_certs = [fp for fp in before_fps if fp in after_fps]
+            old_certs_removed = len(lingering_old_certs) == 0
+
+        checks['previous_org'] = before_org
+        checks['previous_org_recorded'] = previous_org_recorded
+        checks['previous_certs_recorded'] = previous_certs_recorded
+        checks['previous_cert_fingerprints'] = list(before_fps)
+        checks['previous_org_replaced'] = bool(
+            previous_org_recorded
+            and org_is_kg
+            and (before_org != expected_org or not (before_cloud or {}).get('cert_matches_this_pc'))
+        )
+        checks['previous_certs_removed'] = bool(old_certs_removed)
+        checks['lingering_old_certs'] = lingering_old_certs
+        if previous_certs_error:
+            checks['previous_certs_error'] = previous_certs_error
+
         all_ok = (
             after_is_sup
             and org_is_kg
             and bool(cert_matches)
             and escalate_ok
+            and previous_org_recorded
+            and previous_certs_recorded
+            and after_certs_ok
             and old_certs_removed
         )
         if all_ok:
@@ -1412,6 +1675,7 @@ async def run_no_erase_lab(
             'notes': [
                 f'DRY RUN ONLY — zero changes were made to any iPhone.',
                 f'Detected case: {case_info["title"]}',
+                f'Device model check: {pf_report["device_model"]["message"]}',
                 f'iOS check: {pf_report["ios"]["message"]}',
                 f'Preflight ready: {"YES" if pf_report["can_proceed"] else "NO (blockers found)"}',
                 f'Synthetic seed self-verified (dry-run only; keybag_source={seed_meta["keybag_source"]} — live mode requires real device_safety_backup KeyBag): {seed_check["files"]} file(s), CloudConfigurationDetails OK, PC cert matched, purplebuddy={seed_check["purplebuddy_verified"]}.',
@@ -1424,21 +1688,66 @@ async def run_no_erase_lab(
     if case == CASE_ALREADY_KG and not opts.get('allow_already_kg'):
         raise LabError('This iPhone is already supervised by KosherGuard on this PC. Nothing was changed.')
 
-    # Direct strict version gate in live mode (even if a caller passed preflight_override)
+    # Direct strict iPhone 8 device model & exact iOS 16.7.16 gates (even if a caller passed tampered preflight_override)
+    live_model_check = check_device_model_from_info(info, dev=dev)
+    if not live_model_check['ok']:
+        raise LabError(live_model_check['message'])
+    pf_model = pf_report.get('device_model')
+    if (
+        not isinstance(pf_model, dict)
+        or pf_model.get('ok') is not True
+        or pf_model.get('model_id') not in ALLOWED_IPHONE8_MODELS
+        or pf_model.get('model_id') != live_model_check['model_id']
+    ):
+        raise LabError(
+            'Preflight device model verification is missing, invalid, or does not match connected '
+            f'iPhone 8 hardware identifier ({live_model_check["model_id"]!r}). Re-run preflight; nothing was changed.'
+        )
+
     live_ios_check = check_ios_version(info.get('ios'))
     if not live_ios_check['ok']:
         raise LabError(live_ios_check['message'])
+    pf_ios = pf_report.get('ios')
+    if not isinstance(pf_ios, dict) or pf_ios.get('ok') is not True or pf_ios.get('version') != TARGET_IOS_VERSION:
+        raise LabError(
+            f'Preflight iOS verification is missing or does not confirm exact iOS {TARGET_IOS_VERSION}. '
+            'Re-run preflight; nothing was changed.'
+        )
 
-    if not pf_report['can_proceed']:
-        raise LabError('Preflight blocked Experimental LAB:\n- ' + '\n- '.join(pf_report['blockers']))
+    # Guard against tampered preflight switching Case 2 supervised device to Case 1 (or vice versa)
+    if info.get('supervised') is True and case == CASE_1_UNSUPERVISED:
+        raise LabError(
+            'Preflight mismatch: device reports supervised=True, which cannot run as Case 1 (unsupervised). '
+            'Re-run preflight; nothing was changed.'
+        )
+    if info.get('supervised') is False and case in (CASE_2_REPLACE_EXISTING, CASE_ALREADY_KG):
+        raise LabError(
+            'Preflight mismatch: device reports supervised=False, which cannot run as Case 2. '
+            'Re-run preflight; nothing was changed.'
+        )
 
-    # Direct fail-closed & MDM belt-and-suspenders for Case 2 in live mode
+    if pf_report.get('can_proceed') is not True:
+        raise LabError('Preflight blocked Experimental LAB:\n- ' + '\n- '.join(pf_report.get('blockers') or ['Preflight not ready.']))
+
+    # Direct fail-closed & MDM belt-and-suspenders for Case 2 in live mode (even on tampered preflight_override)
+    orig_org: str | None = None
+    orig_fps: list[str] = []
     if case in (CASE_2_REPLACE_EXISTING, CASE_ALREADY_KG):
-        bc = pf_report.get('before_cloud') or {}
-        if bc.get('valid') is not True or bc.get('IsSupervised') is not True:
+        bc = pf_report.get('before_cloud')
+        bc_ok, bc_err, orig_org, orig_fps = validate_case2_before_cloud(bc, require_valid_flag=True)
+        if not bc_ok:
             raise LabError(
-                'Case 2 BLOCKED (fail closed): Valid cloud configuration data from get_cloud_configuration() '
-                'is required in live mode. Nothing was changed.'
+                f'Case 2 BLOCKED (fail closed): Valid supervised cloud configuration with non-empty OrganizationName '
+                f'and valid SupervisorHostCertificates fingerprints is required before backup or restore ({bc_err}). '
+                'Nothing was changed.'
+            )
+        if bc.get('ConfigurationSource') == 1:
+            raise LabError(
+                'Case 2 BLOCKED: Device reports ConfigurationSource=1 (ADE/DEP). Nothing was changed.'
+            )
+        if bc.get('AllowPairing') is False:
+            raise LabError(
+                'Case 2 BLOCKED: Existing supervision sets AllowPairing=False. Nothing was changed.'
             )
         profs = pf_report.get('profiles') or {}
         if profs.get('valid') is not True:
@@ -1452,8 +1761,18 @@ async def run_no_erase_lab(
                 f'Case 2 BLOCKED: Non-KosherGuard MDM payload still installed ({names}). '
                 'Remove the old MDM through its existing management provider first. Nothing was changed.'
             )
+        if profs.get('blocks_host_pairing'):
+            raise LabError(
+                'Case 2 BLOCKED: Installed restriction profile sets allowHostPairing=False. Nothing was changed.'
+            )
+        if profs.get('forces_encrypted_backup'):
+            raise LabError(
+                'Case 2 BLOCKED: Installed restriction profile sets forceEncryptedBackup=True. Nothing was changed.'
+            )
 
-    if pf_report['find_my_enabled'] is None and not opts.get('find_my_manual_confirmed'):
+    if pf_report.get('find_my_enabled') is True:
+        raise LabError('Find My iPhone is ON. Turn it OFF before running live LAB. Nothing was changed.')
+    if pf_report.get('find_my_enabled') is None and not opts.get('find_my_manual_confirmed'):
         raise LabError('Find My iPhone could not be read automatically. Tick the confirmation box that Find My is OFF.')
 
     expected_phrase = case_info['confirm_phrase']
@@ -1462,23 +1781,43 @@ async def run_no_erase_lab(
             f'Tick the Experimental LAB consent box and type {expected_phrase!r} exactly. Nothing was changed.'
         )
 
-    # Confirm same physical phone and exact iOS 16.7.16 right before backup
+    # Confirm same physical iPhone 8 (iPhone10,1 / iPhone10,4) and exact iOS 16.7.16 right before backup
     fresh = await dev.find()
     if fresh.get('serial') != udid:
         raise LabError('The connected iPhone changed before backup started. Nothing was changed.')
-    if 'ios' in fresh and fresh.get('ios') is not None:
-        fresh_ios = check_ios_version(fresh.get('ios'))
-        if not fresh_ios['ok']:
-            raise LabError(fresh_ios['message'])
+    fresh_model = check_device_model_from_info(fresh, dev=dev)
+    if not fresh_model['ok']:
+        raise LabError(fresh_model['message'])
+    if fresh_model['model_id'] != live_model_check['model_id']:
+        raise LabError(
+            f'Connected device model changed ({live_model_check["model_id"]!r} -> {fresh_model["model_id"]!r}). '
+            'Nothing was changed.'
+        )
+    fresh_ios = check_ios_version(fresh.get('ios'))
+    if not fresh_ios['ok']:
+        raise LabError(fresh_ios['message'])
+    if fresh.get('supervised') is True and case == CASE_1_UNSUPERVISED:
+        raise LabError('Connected iPhone is supervised, which does not match Case 1 (unsupervised). Nothing was changed.')
+
+    # Persist original organization & certificate fingerprints BEFORE any backup or restore write
+    recorded_before_cloud = dict(pf_report['before_cloud'])
+    if case in (CASE_2_REPLACE_EXISTING, CASE_ALREADY_KG):
+        recorded_before_cloud['OrganizationName'] = orig_org
+        recorded_before_cloud['previous_org'] = orig_org
+        recorded_before_cloud['cert_fingerprints'] = list(orig_fps)
+        recorded_before_cloud['previous_cert_fingerprints'] = list(orig_fps)
 
     state: dict[str, Any] = {
         'lab_version': LAB_VERSION,
         'udid': udid,
         'ios': info.get('ios'),
         'model': info.get('model'),
+        'device_model_id': live_model_check['model_id'],
         'case': case,
         'phase': 'preflight_ok',
-        'before_cloud': pf_report['before_cloud'],
+        'before_cloud': recorded_before_cloud,
+        'original_organization': orig_org,
+        'previous_cert_fingerprints': list(orig_fps),
         'before_profiles': pf_report['profiles']['non_kg_profiles'],
         'safety_backup_dir': None,
         'error': '',
@@ -1545,10 +1884,19 @@ async def run_no_erase_lab(
         state['seed_keybag_source'] = seed_meta['keybag_source']
         save_lab_state(state)
 
-        # Re-confirm same phone immediately before partial restore
+        # Re-confirm same physical iPhone 8 & exact iOS 16.7.16 immediately before partial restore
         fresh2 = await dev.find()
         if fresh2.get('serial') != udid:
             raise LabError('The connected iPhone changed after backup. Partial restore cancelled; nothing was changed.')
+        fresh2_model = check_device_model_from_info(fresh2, dev=dev)
+        if not fresh2_model['ok'] or fresh2_model['model_id'] != live_model_check['model_id']:
+            raise LabError(
+                'Connected device model is not the verified iPhone 8 after backup '
+                f'({fresh2_model["message"]}). Partial restore cancelled; nothing was changed.'
+            )
+        fresh2_ios = check_ios_version(fresh2.get('ios'))
+        if not fresh2_ios['ok']:
+            raise LabError(f'iOS version check failed after backup ({fresh2_ios["message"]}). Partial restore cancelled.')
 
         # Step 3: Apply partial seed (NO ERASE) & restart
         if step_cb:
@@ -1564,7 +1912,7 @@ async def run_no_erase_lab(
         state['phase'] = 'verifying'
         save_lab_state(state)
         verify_fn = verify_post_fn or verify_post_restore
-        post = await verify_fn(dev, key_path, case, pf_report['before_cloud'], usb.ORG)
+        post = await verify_fn(dev, key_path, case, recorded_before_cloud, usb.ORG)
 
         state['phase'] = 'completed' if post['verified'] else 'unconfirmed'
         state['verdict'] = post['verdict']
@@ -1642,11 +1990,34 @@ def self_test() -> dict:
         seed_root = tpath / 'seed'
         build_supervision_seed(seed_root, '00008020-TESTUDID0001', key_file, device_keybag=kb)
         v = verify_seed_backup(seed_root, '00008020-TESTUDID0001', key_file)
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding
+
         ios16_exact = check_ios_version('16.7.16')
         ios16_other = check_ios_version('16.7.15')
         ios15 = check_ios_version('15.8.3')
         ios18 = check_ios_version('18.5')
         ios27 = check_ios_version('27.0')
+        m_global = check_device_model('iPhone10,1')
+        m_gsm = check_device_model('iPhone10,4')
+        m_plus = check_device_model('iPhone10,2')
+        m_x = check_device_model('iPhone10,3')
+        m_disp = check_device_model('iPhone 8')
+        m_empty = check_device_model('')
+
+        der_cert = x509.load_pem_x509_certificate(key_file.read_bytes()).public_bytes(Encoding.DER)
+        c2_ok, _ = validate_cloud_configuration(
+            {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'SupervisorHostCertificates': [der_cert]},
+            require_supervised=True,
+        )
+        c2_bad_cert, _ = validate_cloud_configuration(
+            {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'SupervisorHostCertificates': [b'not-a-cert']},
+            require_supervised=True,
+        )
+        c2_no_org, _ = validate_cloud_configuration(
+            {'IsSupervised': True, 'OrganizationName': '   ', 'SupervisorHostCertificates': [der_cert]},
+            require_supervised=True,
+        )
         if not (
             v['verified']
             and ios16_exact['ok']
@@ -1654,12 +2025,23 @@ def self_test() -> dict:
             and not ios15['ok']
             and not ios18['ok']
             and not ios27['ok']
+            and m_global['ok']
+            and m_gsm['ok']
+            and not m_plus['ok']
+            and not m_x['ok']
+            and not m_disp['ok']
+            and not m_empty['ok']
+            and c2_ok
+            and not c2_bad_cert
+            and not c2_no_org
         ):
-            raise LabError('Self-test failed: strict iOS 16.7.16 version gate or seed check mismatch')
+            raise LabError('Self-test failed: strict iPhone 8 / iOS 16.7.16 / Case 2 cloud-config gate mismatch')
         return {
             'passed': True,
             'seed_verified': True,
             'ios16_supported': True,
             'exact_ios16_7_16_only': True,
+            'iphone8_model_only': True,
+            'case2_cloud_validation_strict': True,
             'ios27_blocked': True,
         }

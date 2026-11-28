@@ -18,6 +18,19 @@ def _make_keybag_pem(tmp_dir: Path, cn: str = 'KosherGuard') -> Path:
     return p
 
 
+_DER_CERT_CACHE: dict[str, bytes] = {}
+
+
+def _make_der_cert(cn: str = 'Tech Lockdown') -> bytes:
+    if cn not in _DER_CERT_CACHE:
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding
+        with tempfile.TemporaryDirectory() as td:
+            pem_path = _make_keybag_pem(Path(td), cn=cn)
+            _DER_CERT_CACHE[cn] = x509.load_pem_x509_certificate(pem_path.read_bytes()).public_bytes(Encoding.DER)
+    return _DER_CERT_CACHE[cn]
+
+
 def _make_verified_backup_fixture(root: Path, udid: str, encrypted: bool = False, keybag: bytes | None = None) -> Path:
     dd = root / udid
     dd.mkdir(parents=True, exist_ok=True)
@@ -37,19 +50,40 @@ def _make_verified_backup_fixture(root: Path, udid: str, encrypted: bool = False
 
 
 class MockLabDevice:
-    def __init__(self, serial='00008020-TESTIPHONE8', supervised=False, backup_root: Path | None = None):
+    def __init__(
+        self,
+        serial='00008020-TESTIPHONE8',
+        supervised=False,
+        backup_root: Path | None = None,
+        product_type='iPhone10,1',
+        ios='16.7.16',
+        on_backup=None,
+    ):
         self.serial = serial
         self.supervised = supervised
         self.backup_root = backup_root
+        self.product_type = product_type
+        self.ios = ios
+        self.on_backup = on_backup
         self.ops = []
         self.restore_calls = []
 
     async def find(self):
         self.ops.append('find')
-        return {'serial': self.serial, 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'Test iPhone 8', 'supervised': self.supervised}
+        hw = {'product': self.product_type, 'serial': 'SN-IPHONE8', 'udid': self.serial, 'build': '20H360'} if self.product_type is not None else {}
+        return {
+            'serial': self.serial,
+            'model': 'iPhone 8',
+            'ios': self.ios,
+            'name': 'Test iPhone 8',
+            'supervised': self.supervised,
+            'hw': hw,
+        }
 
     async def backup_to_pc(self, progress, password=''):
         self.ops.append('backup')
+        if self.on_backup is not None:
+            self.on_backup()
         if self.backup_root is None:
             raise usb.BackupError('Mock backup failure')
         return usb.verify_backup(self.backup_root, self.serial, password)
@@ -100,7 +134,7 @@ class VersionCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         empty_profs = {'OrderedIdentifiers': [], 'ProfileMetadata': {}}
         pf_ok = {'encrypted': False, 'space': 'ok', 'space_msg': '30 GB free', 'backups': []}
         for bad_ios in ('15.8.3', '16.7.15', '16.7.17', '17.2.1', '18.5', '26.1', '27.0'):
-            info = {'serial': '00008020-VERGATE', 'model': 'iPhone 8', 'ios': bad_ios, 'name': 'Test', 'supervised': False}
+            info = {'serial': '00008020-VERGATE', 'model': 'iPhone 8', 'ios': bad_ios, 'name': 'Test', 'supervised': False, 'hw': {'product': 'iPhone10,1'}}
             pf = lab.evaluate_preflight(info, pf_ok, {}, empty_profs, False, 90, True, False)
             self.assertFalse(pf['can_proceed'], f'Preflight must block iOS {bad_ios}')
             dev = MockLabDevice(serial=info['serial'], supervised=False)
@@ -119,6 +153,146 @@ class VersionCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                     lambda *a: None, preflight_override=tampered_pf,
                 )
             self.assertEqual(dev.ops, [], f'No USB ops allowed when refusing iOS {bad_ios}')
+
+
+class DeviceModelGateTests(unittest.IsolatedAsyncioTestCase):
+    def _base_pf_ok(self):
+        return {'encrypted': False, 'space': 'ok', 'space_msg': '30 GB free', 'backups': []}
+
+    def _empty_profs(self):
+        return {'Status': 'Acknowledged', 'OrderedIdentifiers': [], 'ProfileMetadata': {}}
+
+    def test_valid_iphone8_model_identifiers_accepted(self):
+        for valid_id in ('iPhone10,1', 'iPhone10,4', '  iPhone10,1  ', ' iPhone10,4 '):
+            r = lab.check_device_model(valid_id)
+            self.assertTrue(r['ok'], f'Expected valid iPhone 8 id {valid_id!r}')
+            self.assertEqual(r['tier'], 'target_iphone8')
+            self.assertIn(r['model_id'], lab.ALLOWED_IPHONE8_MODELS)
+
+        # Accepted via hw.product (Build 24 RealDevice.connect shape), ProductType, model, and lockdown all_values
+        info_hw = {'serial': 'U1', 'model': 'iPhone 8', 'ios': '16.7.16', 'supervised': False, 'hw': {'product': 'iPhone10,1'}}
+        self.assertTrue(lab.check_device_model_from_info(info_hw)['ok'])
+        info_pt = {'serial': 'U2', 'model': 'iPhone 8', 'ProductType': 'iPhone10,4', 'ios': '16.7.16', 'supervised': False}
+        self.assertTrue(lab.check_device_model_from_info(info_pt)['ok'])
+        info_direct = {'serial': 'U3', 'model': 'iPhone10,4', 'ios': '16.7.16', 'supervised': False}
+        self.assertTrue(lab.check_device_model_from_info(info_direct)['ok'])
+
+        class FakeDevWithLockdown:
+            class client:
+                all_values = {'ProductType': 'iPhone10,4'}
+        self.assertTrue(lab.check_device_model_from_info({'serial': 'U4', 'model': 'iPhone 8', 'ios': '16.7.16'}, dev=FakeDevWithLockdown())['ok'])
+
+    def test_invalid_and_missing_model_identifiers_hard_blocked(self):
+        bad_models = (
+            'iPhone10,2',   # iPhone 8 Plus (Global)
+            'iPhone10,5',   # iPhone 8 Plus (GSM)
+            'iPhone10,3',   # iPhone X (Global)
+            'iPhone10,6',   # iPhone X (GSM)
+            'iPhone9,1',    # iPhone 7
+            'iPhone9,3',    # iPhone 7
+            'iPhone12,8',   # iPhone SE (2nd gen)
+            'iPhone14,7',   # iPhone 14
+            'iPad7,5',      # iPad
+            'iPhone 8',     # Display-only string without ProductType
+            'iphone10,1',   # Wrong case
+            '',
+            '   ',
+            None,
+        )
+        for bad in bad_models:
+            r = lab.check_device_model(bad)
+            self.assertFalse(r['ok'], f'Expected model {bad!r} to be refused')
+            info = {'serial': '00008020-BADMODEL', 'model': bad if isinstance(bad, str) else 'iPhone', 'ios': '16.7.16', 'supervised': False, 'hw': {'product': bad or ''}}
+            pf = lab.evaluate_preflight(info, self._base_pf_ok(), {}, self._empty_profs(), False, 90, True, False)
+            self.assertFalse(pf['can_proceed'], f'Preflight must block model {bad!r}')
+            self.assertFalse(pf['device_model']['ok'])
+
+        # Display-only 'iPhone 8' with no hw.product or ProductType must also fail closed
+        disp_only = {'serial': '00008020-DISPONLY', 'model': 'iPhone 8', 'ios': '16.7.16', 'supervised': False}
+        pf_disp = lab.evaluate_preflight(disp_only, self._base_pf_ok(), {}, self._empty_profs(), False, 90, True, False)
+        self.assertFalse(pf_disp['can_proceed'])
+        self.assertFalse(pf_disp['device_model']['ok'])
+
+    def test_lockdown_vs_info_model_mismatch_hard_blocked(self):
+        class FakeDevMismatch:
+            class client:
+                all_values = {'ProductType': 'iPhone10,2'}
+        info_claimed_8 = {'serial': 'U-MIS', 'model': 'iPhone 8', 'ios': '16.7.16', 'supervised': False, 'hw': {'product': 'iPhone10,1'}}
+        chk = lab.check_device_model_from_info(info_claimed_8, dev=FakeDevMismatch())
+        self.assertFalse(chk['ok'])
+        self.assertEqual(chk['tier'], 'model_mismatch')
+
+    async def test_live_mode_refuses_invalid_models_and_tampered_preflight(self):
+        # 1. Invalid model in info even when preflight_override is tampered to can_proceed=True and fake iPhone10,1
+        for bad_pt in ('iPhone10,2', 'iPhone10,3', 'iPhone10,5', 'iPhone10,6', 'iPhone9,1', 'iPhone12,8', 'iPad7,5', ''):
+            info = {'serial': '00008020-MODELGATE', 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'Test', 'supervised': False, 'hw': {'product': bad_pt}}
+            pf = lab.evaluate_preflight(info, self._base_pf_ok(), {}, self._empty_profs(), False, 90, True, False)
+            self.assertFalse(pf['can_proceed'])
+            tampered_pf = dict(
+                pf,
+                can_proceed=True,
+                blockers=[],
+                device_model={'ok': True, 'tier': 'target_iphone8', 'model_id': 'iPhone10,1', 'message': 'fake'},
+            )
+            dev = MockLabDevice(serial=info['serial'], supervised=False, product_type=bad_pt or 'iPhone10,2')
+            with self.assertRaises(lab.LabError):
+                await lab.run_no_erase_lab(
+                    dev, info,
+                    {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                    lambda *a: None, preflight_override=tampered_pf,
+                )
+            self.assertEqual(dev.ops, [], f'No USB ops allowed for refused model {bad_pt!r}')
+
+        # 2. Tampered preflight_override with missing device_model block even on valid info -> refused
+        valid_info = {'serial': '00008020-VALID8', 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'Test', 'supervised': False, 'hw': {'product': 'iPhone10,1'}}
+        valid_pf = lab.evaluate_preflight(valid_info, self._base_pf_ok(), {}, self._empty_profs(), False, 90, True, False)
+        tampered_no_model = dict(valid_pf)
+        tampered_no_model.pop('device_model', None)
+        dev_ok = MockLabDevice(serial=valid_info['serial'], supervised=False, product_type='iPhone10,1')
+        with self.assertRaises(lab.LabError):
+            await lab.run_no_erase_lab(
+                dev_ok, valid_info,
+                {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                lambda *a: None, preflight_override=tampered_no_model,
+            )
+        self.assertEqual(dev_ok.ops, [])
+
+        # 3. info claims iPhone10,1, but fresh dev.find() right before backup reports iPhone10,2 -> refused before backup!
+        dev_wrong_fresh = MockLabDevice(serial=valid_info['serial'], supervised=False, product_type='iPhone10,2')
+        with self.assertRaises(lab.LabError):
+            await lab.run_no_erase_lab(
+                dev_wrong_fresh, valid_info,
+                {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                lambda *a: None, preflight_override=valid_pf,
+            )
+        self.assertEqual(dev_wrong_fresh.ops, ['find'])
+
+        # 4. Model changes between backup (fresh=iPhone10,1) and partial restore (fresh2=iPhone10,3) -> restore cancelled!
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            key = _make_keybag_pem(t)
+            broot = _make_verified_backup_fixture(t / 'backups', valid_info['serial'])
+            dev_swap = MockLabDevice(serial=valid_info['serial'], supervised=False, backup_root=broot, product_type='iPhone10,1')
+            calls = {'n': 0}
+
+            async def swap_model_on_second_find():
+                calls['n'] += 1
+                dev_swap.ops.append('find')
+                pt = 'iPhone10,1' if calls['n'] == 1 else 'iPhone10,3'
+                return {'serial': valid_info['serial'], 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'Test', 'supervised': False, 'hw': {'product': pt}}
+
+            dev_swap.find = swap_model_on_second_find
+
+            async def forbidden_apply(*a, **kw):
+                raise AssertionError('apply_seed must NOT be called when model changed!')
+
+            with patch.object(usb, 'get_identity', return_value=key), patch.object(lab, 'lab_state_path', return_value=t / 's.json'):
+                with self.assertRaises(lab.LabError):
+                    await lab.run_no_erase_lab(
+                        dev_swap, valid_info,
+                        {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                        lambda *a: None, preflight_override=valid_pf, apply_seed_fn=forbidden_apply,
+                    )
 
 
 class MbdbAndKeybagTests(unittest.TestCase):
@@ -221,7 +395,7 @@ class SeedBuilderTests(unittest.TestCase):
 
 class Case1UnsupervisedTests(unittest.IsolatedAsyncioTestCase):
     def _case1_info(self):
-        return {'serial': '00008020-CASE1PHONE', 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'Spare iPhone 8', 'supervised': False}
+        return {'serial': '00008020-CASE1PHONE', 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'Spare iPhone 8', 'supervised': False, 'hw': {'product': 'iPhone10,1'}}
 
     def _case1_pf(self, **overrides):
         base = {'encrypted': False, 'space': 'ok', 'space_msg': '30 GB free', 'backups': []}
@@ -365,7 +539,7 @@ class Case1UnsupervisedTests(unittest.IsolatedAsyncioTestCase):
             async def swapped_find():
                 calls.append(1)
                 dev_swap.ops.append('find')
-                return {'serial': info['serial'] if len(calls) == 1 else 'DIFFERENT-PHONE', 'supervised': False}
+                return {'serial': info['serial'] if len(calls) == 1 else 'DIFFERENT-PHONE', 'ios': '16.7.16', 'model': 'iPhone 8', 'hw': {'product': 'iPhone10,1'}, 'supervised': False}
             dev_swap.find = swapped_find
             with patch.object(usb, 'get_identity', return_value=key), patch.object(lab, 'lab_state_path', return_value=t / 's2.json'):
                 with self.assertRaises(lab.LabError):
@@ -438,8 +612,8 @@ class Case1UnsupervisedTests(unittest.IsolatedAsyncioTestCase):
 
 
 class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
-    def _case2_info(self):
-        return {'serial': '00008020-CASE2TL', 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'TL iPhone 8', 'supervised': True}
+    def _case2_info(self, product_type='iPhone10,4'):
+        return {'serial': '00008020-CASE2TL', 'model': 'iPhone 8', 'ios': '16.7.16', 'name': 'TL iPhone 8', 'supervised': True, 'hw': {'product': product_type}}
 
     def _tl_cloud(self, **overrides):
         c = {
@@ -448,7 +622,7 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
             'ConfigurationSource': 2,
             'AllowPairing': True,
             'IsMDMUnremovable': False,
-            'SupervisorHostCertificates': [b'tech-lockdown-der-cert-bytes'],
+            'SupervisorHostCertificates': [_make_der_cert('Tech Lockdown')],
         }
         c.update(overrides)
         return c
@@ -540,7 +714,7 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
         info = self._case2_info()
         pf_mdm = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._tl_profiles(mdm=True), False, 90, True, False)
         self.assertFalse(pf_mdm['can_proceed'])
-        dev = MockLabDevice(serial=info['serial'], supervised=True)
+        dev = MockLabDevice(serial=info['serial'], supervised=True, product_type='iPhone10,4')
         with self.assertRaises(lab.LabError) as ctx:
             await lab.run_no_erase_lab(
                 dev, info,
@@ -633,7 +807,7 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any('get_cloud_configuration()' in b for b in pf_fail_cloud['blockers']))
 
         # Live mode refuses both failed preflights with zero USB ops
-        dev = MockLabDevice(serial=info['serial'], supervised=True)
+        dev = MockLabDevice(serial=info['serial'], supervised=True, product_type='iPhone10,4')
         for bad_pf in (pf_fail_prof, pf_fail_cloud):
             with self.assertRaises(lab.LabError):
                 await lab.run_no_erase_lab(
@@ -649,7 +823,7 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
             key = _make_keybag_pem(t)
             info = self._case2_info()
             broot = _make_verified_backup_fixture(t / 'backup', info['serial'])
-            dev = MockLabDevice(serial=info['serial'], supervised=True, backup_root=broot)
+            dev = MockLabDevice(serial=info['serial'], supervised=True, backup_root=broot, product_type='iPhone10,4')
             pf = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._tl_profiles(), False, 90, True, False)
 
             async def fake_apply(d, seed_root, udid, prog):
@@ -695,10 +869,15 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
             from cryptography import x509
             from cryptography.hazmat.primitives.serialization import Encoding
             kg_der = x509.load_pem_x509_certificate(key.read_bytes()).public_bytes(Encoding.DER)
-            tl_der = b'old-tech-lockdown-cert'
+            tl_der = _make_der_cert('Tech Lockdown')
+            tl_fp = hashlib.sha256(tl_der).hexdigest()
             before_cloud = {
-                'IsSupervised': True, 'OrganizationName': 'Tech Lockdown',
-                'cert_fingerprints': [hashlib.sha256(tl_der).hexdigest()[:16]],
+                'valid': True,
+                'IsSupervised': True,
+                'OrganizationName': 'Tech Lockdown',
+                'previous_org': 'Tech Lockdown',
+                'cert_fingerprints': [tl_fp],
+                'previous_cert_fingerprints': [tl_fp],
                 'cert_matches_this_pc': False,
             }
 
@@ -743,6 +922,190 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_ok['verdict'], 'verified_replaced')
             self.assertTrue(r_ok['checks']['escalate_accepted'])
             self.assertTrue(r_ok['checks']['previous_certs_removed'])
+
+    def test_case2_validate_cloud_configuration_strict_requirements(self):
+        valid_der = _make_der_cert('Tech Lockdown')
+        valid_der_2 = _make_der_cert('Other Supervisor')
+
+        # Valid single-cert and multi-cert Case 2 cloud configurations pass
+        ok, err = lab.validate_cloud_configuration(self._tl_cloud(), require_supervised=True)
+        self.assertTrue(ok, err)
+        ok2, err2 = lab.validate_cloud_configuration(
+            self._tl_cloud(SupervisorHostCertificates=[valid_der, valid_der_2]),
+            require_supervised=True,
+        )
+        self.assertTrue(ok2, err2)
+
+        # Unsupervised False passes only when require_supervised=False
+        self.assertTrue(lab.validate_cloud_configuration({'IsSupervised': False}, require_supervised=False)[0])
+        self.assertFalse(lab.validate_cloud_configuration({'IsSupervised': False}, require_supervised=True)[0])
+
+        # Every missing / malformed / non-strict field must fail Case 2 validation & preflight
+        bad_clouds = [
+            # Non-True / non-bool IsSupervised
+            self._tl_cloud(IsSupervised=False),
+            self._tl_cloud(IsSupervised=1),
+            self._tl_cloud(IsSupervised='true'),
+            self._tl_cloud(IsSupervised=None),
+            {k: v for k, v in self._tl_cloud().items() if k != 'IsSupervised'},
+            # Missing / empty / whitespace / non-string OrganizationName
+            {k: v for k, v in self._tl_cloud().items() if k != 'OrganizationName'},
+            self._tl_cloud(OrganizationName=None),
+            self._tl_cloud(OrganizationName=''),
+            self._tl_cloud(OrganizationName='   \t\n  '),
+            self._tl_cloud(OrganizationName=123),
+            # Missing / empty / non-list / malformed SupervisorHostCertificates
+            {k: v for k, v in self._tl_cloud().items() if k != 'SupervisorHostCertificates'},
+            self._tl_cloud(SupervisorHostCertificates=None),
+            self._tl_cloud(SupervisorHostCertificates=[]),
+            self._tl_cloud(SupervisorHostCertificates=valid_der),       # bytes instead of list
+            self._tl_cloud(SupervisorHostCertificates={'cert': valid_der}),
+            self._tl_cloud(SupervisorHostCertificates=['not-bytes']),
+            self._tl_cloud(SupervisorHostCertificates=[12345]),
+            self._tl_cloud(SupervisorHostCertificates=[None]),
+            self._tl_cloud(SupervisorHostCertificates=[b'']),
+            self._tl_cloud(SupervisorHostCertificates=[b'not-a-valid-der-cert']),
+            self._tl_cloud(SupervisorHostCertificates=[valid_der[:24]]),  # truncated DER
+            self._tl_cloud(SupervisorHostCertificates=[valid_der, b'corrupted-second-cert']),
+        ]
+        info = self._case2_info()
+        for idx, bad_c in enumerate(bad_clouds):
+            ok_c, reason = lab.validate_cloud_configuration(bad_c, require_supervised=True)
+            self.assertFalse(ok_c, f'bad_clouds[{idx}] unexpectedly passed validate_cloud_configuration: {bad_c!r}')
+            self.assertTrue(bool(reason))
+            rep = lab.evaluate_preflight(info, self._pf_ok(), bad_c, self._empty_valid_profiles(), False, 90, True, False)
+            self.assertFalse(rep['can_proceed'], f'bad_clouds[{idx}] must block Case 2 preflight')
+            self.assertFalse(rep['before_cloud']['valid'])
+            self.assertEqual(rep['before_cloud']['previous_cert_fingerprints'], [])
+
+        # Valid preflight records original OrganizationName and SHA-256 certificate fingerprints
+        ok_rep = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._empty_valid_profiles(), False, 90, True, False)
+        self.assertTrue(ok_rep['can_proceed'])
+        self.assertEqual(ok_rep['before_cloud']['OrganizationName'], 'Tech Lockdown')
+        self.assertEqual(ok_rep['before_cloud']['previous_org'], 'Tech Lockdown')
+        expected_fp = hashlib.sha256(valid_der).hexdigest()
+        self.assertEqual(ok_rep['before_cloud']['cert_fingerprints'], [expected_fp])
+        self.assertEqual(ok_rep['before_cloud']['previous_cert_fingerprints'], [expected_fp])
+
+    async def test_case2_live_mode_blocks_tampered_preflight_and_persists_original_metadata_before_write(self):
+        info = self._case2_info()
+        valid_pf = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._empty_valid_profiles(), False, 90, True, False)
+        self.assertTrue(valid_pf['can_proceed'])
+        valid_bc = dict(valid_pf['before_cloud'])
+
+        # All tampered Case 2 preflight_override variants MUST fail BEFORE dev.find() / backup / restore
+        tampered_variants = [
+            # Missing / empty OrganizationName
+            dict(valid_pf, before_cloud=dict(valid_bc, OrganizationName='', previous_org='')),
+            dict(valid_pf, before_cloud=dict(valid_bc, OrganizationName='   ', previous_org='   ')),
+            dict(valid_pf, before_cloud=dict(valid_bc, OrganizationName=None, previous_org=None)),
+            # Missing / empty / malformed certificate fingerprints
+            dict(valid_pf, before_cloud=dict(valid_bc, cert_fingerprints=[], previous_cert_fingerprints=[])),
+            dict(valid_pf, before_cloud={k: v for k, v in valid_bc.items() if k not in ('cert_fingerprints', 'previous_cert_fingerprints')}),
+            dict(valid_pf, before_cloud=dict(valid_bc, cert_fingerprints=['not-a-hex-fp'], previous_cert_fingerprints=['not-a-hex-fp'])),
+            dict(valid_pf, before_cloud=dict(valid_bc, cert_fingerprints=['a' * 64], previous_cert_fingerprints=['b' * 64])),
+            # Non-strict IsSupervised or valid=False
+            dict(valid_pf, before_cloud=dict(valid_bc, IsSupervised=1)),
+            dict(valid_pf, before_cloud=dict(valid_bc, IsSupervised=False)),
+            dict(valid_pf, before_cloud=dict(valid_bc, valid=False)),
+            # Tampered ADE/DEP or AllowPairing=False with forced can_proceed=True
+            dict(valid_pf, before_cloud=dict(valid_bc, ConfigurationSource=1)),
+            dict(valid_pf, before_cloud=dict(valid_bc, AllowPairing=False)),
+            # Tampered case downgrade: trying to run a supervised device as Case 1
+            dict(valid_pf, case=lab.CASE_1_UNSUPERVISED, case_info={'case': lab.CASE_1_UNSUPERVISED, 'title': 'Fake Case 1', 'confirm_phrase': lab.PHRASE_CASE_1}),
+        ]
+        for idx, tpf in enumerate(tampered_variants):
+            dev = MockLabDevice(serial=info['serial'], supervised=True, product_type='iPhone10,4')
+            phrase = tpf['case_info']['confirm_phrase']
+            with self.assertRaises(lab.LabError, msg=f'tampered_variants[{idx}] must be blocked'):
+                await lab.run_no_erase_lab(
+                    dev, info,
+                    {'dry_run': False, 'consent_checked': True, 'confirm_phrase': phrase},
+                    lambda *a: None, preflight_override=tpf,
+                )
+            self.assertEqual(dev.ops, [], f'No USB ops allowed for tampered_variants[{idx}]')
+
+        # Valid Case 2 live run MUST save original org and cert fingerprints to state BEFORE backup_to_pc runs!
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            key = _make_keybag_pem(t)
+            broot = _make_verified_backup_fixture(t / 'backups', info['serial'])
+            state_file = t / 'lab-state.json'
+            snapshot_before_backup = {}
+
+            def capture_state_before_backup():
+                snapshot_before_backup.update(lab.load_lab_state())
+
+            dev = MockLabDevice(
+                serial=info['serial'], supervised=True, backup_root=broot,
+                product_type='iPhone10,4', on_backup=capture_state_before_backup,
+            )
+
+            async def fake_apply(d, seed_root, udid, prog):
+                return {'restored': True}
+
+            async def fake_verify(d, kp, case, before_cloud, org):
+                return {
+                    'verdict': 'verified_replaced', 'verified': True,
+                    'checks': {'cert_matches_this_pc': True, 'escalate_accepted': True, 'previous_org_replaced': True, 'previous_certs_removed': True},
+                    'after_cloud': {'IsSupervised': True, 'OrganizationName': org, 'cert_fingerprints': ['c' * 64], 'cert_matches_this_pc': True},
+                    'remaining_profiles': lab.inspect_installed_profiles(self._empty_valid_profiles()),
+                }
+
+            with patch.object(usb, 'get_identity', return_value=key), patch.object(lab, 'lab_state_path', return_value=state_file):
+                res = await lab.run_no_erase_lab(
+                    dev, info,
+                    {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_2},
+                    lambda *a: None, preflight_override=valid_pf, apply_seed_fn=fake_apply, verify_post_fn=fake_verify,
+                )
+            self.assertTrue(res['verified'])
+            expected_fp = hashlib.sha256(_make_der_cert('Tech Lockdown')).hexdigest()
+            self.assertEqual(snapshot_before_backup.get('original_organization'), 'Tech Lockdown')
+            self.assertEqual(snapshot_before_backup.get('previous_cert_fingerprints'), [expected_fp])
+            self.assertEqual(snapshot_before_backup.get('device_model_id'), 'iPhone10,4')
+
+    async def test_case2_verify_post_restore_refuses_verified_replaced_without_recorded_original_certs(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            key = _make_keybag_pem(t)
+            from cryptography import x509
+            from cryptography.hazmat.primitives.serialization import Encoding
+            kg_der = x509.load_pem_x509_certificate(key.read_bytes()).public_bytes(Encoding.DER)
+
+            class FakeDev:
+                client = object()
+                async def _is_supervised(self): return True
+
+            class PerfectAfterMC:
+                def __init__(self, *a): pass
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): pass
+                async def get_cloud_configuration(self):
+                    return {'IsSupervised': True, 'OrganizationName': 'KosherGuard', 'SupervisorHostCertificates': [kg_der]}
+                async def get_profile_list(self):
+                    return {'Status': 'Acknowledged', 'OrderedIdentifiers': [], 'ProfileMetadata': {}}
+                async def escalate(self, kp):
+                    return True
+
+            import pymobiledevice3.services.mobile_config as mc_mod
+            missing_before_cases = [
+                None,
+                {},
+                {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'cert_fingerprints': []},
+                {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'previous_cert_fingerprints': []},
+                {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown'},
+                {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'cert_fingerprints': ['not-valid-hex']},
+                {'IsSupervised': True, 'OrganizationName': '', 'cert_fingerprints': ['a' * 64]},
+                {'valid': False, 'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'cert_fingerprints': ['a' * 64]},
+            ]
+            with patch.object(mc_mod, 'MobileConfigService', PerfectAfterMC):
+                for idx, bad_before in enumerate(missing_before_cases):
+                    res = await lab.verify_post_restore(FakeDev(), key, lab.CASE_2_REPLACE_EXISTING, bad_before)
+                    self.assertFalse(res['verified'], f'Case {idx} must NOT verify without recorded original cert fingerprints')
+                    self.assertNotEqual(res['verdict'], 'verified_replaced', f'Case {idx} must NEVER return verified_replaced')
+                    self.assertFalse(res['checks']['previous_certs_removed'], f'Case {idx} must NOT claim previous_certs_removed=True')
+                    self.assertFalse(res['checks']['previous_certs_recorded'], f'Case {idx} must report previous_certs_recorded=False')
+                    self.assertIn('previous_certs_error', res['checks'])
 
 
 class SafetyIsolationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -797,6 +1160,8 @@ class SafetyIsolationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r['seed_verified'])
         self.assertTrue(r['ios16_supported'])
         self.assertTrue(r['exact_ios16_7_16_only'])
+        self.assertTrue(r['iphone8_model_only'])
+        self.assertTrue(r['case2_cloud_validation_strict'])
         self.assertTrue(r['ios27_blocked'])
 
 

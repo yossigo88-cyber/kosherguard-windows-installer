@@ -417,11 +417,19 @@ class App:
             self.submit(get(),done)
     def _preview_lab_preflight(self, case2=False):
         if case2:
-            info = {'name': 'Sample iPhone 8', 'model': 'iPhone 8', 'ios': '16.7.16', 'serial': '00008020-SAMPLECASE2', 'supervised': True}
-            cloud = {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'ConfigurationSource': 2, 'AllowPairing': True, 'SupervisorHostCertificates': [b'tech-lockdown-sample-cert']}
+            import tempfile
+            from cryptography import x509
+            from cryptography.hazmat.primitives.serialization import Encoding
+            from pymobiledevice3.ca import create_keybag_file
+            with tempfile.TemporaryDirectory(prefix='kg-preview-cert-') as td:
+                kp = Path(td) / 'sample-tl.pem'
+                create_keybag_file(kp, 'Tech Lockdown')
+                sample_der = x509.load_pem_x509_certificate(kp.read_bytes()).public_bytes(Encoding.DER)
+            info = {'name': 'Sample iPhone 8', 'model': 'iPhone 8', 'ios': '16.7.16', 'serial': '00008020-SAMPLECASE2', 'supervised': True, 'hw': {'product': 'iPhone10,4', 'serial': 'PREVIEW002', 'udid': '00008020-SAMPLECASE2', 'build': '20H360'}}
+            cloud = {'IsSupervised': True, 'OrganizationName': 'Tech Lockdown', 'ConfigurationSource': 2, 'AllowPairing': True, 'SupervisorHostCertificates': [sample_der]}
             profs = {'OrderedIdentifiers': ['com.techlockdown.profile'], 'ProfileMetadata': {'com.techlockdown.profile': {'PayloadDisplayName': 'Tech Lockdown Profile', 'PayloadOrganization': 'Tech Lockdown', 'PayloadRemovalDisallowed': True, 'PayloadContent': [{'PayloadType': 'com.apple.dnsSettings.managed'}]}}}
             return no_erase_lab.evaluate_preflight(info, {'encrypted': False, 'space': 'ok', 'space_msg': 'Space OK (preview)', 'backups': []}, cloud, profs, False, 85, True, False)
-        info = {'name': 'Sample iPhone 8', 'model': 'iPhone 8', 'ios': '16.7.16', 'serial': '00008020-SAMPLECASE1', 'supervised': False}
+        info = {'name': 'Sample iPhone 8', 'model': 'iPhone 8', 'ios': '16.7.16', 'serial': '00008020-SAMPLECASE1', 'supervised': False, 'hw': {'product': 'iPhone10,1', 'serial': 'PREVIEW001', 'udid': '00008020-SAMPLECASE1', 'build': '20H360'}}
         return no_erase_lab.evaluate_preflight(info, {'encrypted': False, 'space': 'ok', 'space_msg': 'Space OK (preview)', 'backups': []}, {}, {'OrderedIdentifiers': [], 'ProfileMetadata': {}}, False, 85, True, False)
 
     def no_erase_lab_open(self):
@@ -433,8 +441,8 @@ class App:
     def no_erase_lab_screen(self, pf_report):
         self.lab_pf = pf_report
         self.clear()
-        self.title('Experimental LAB: No-Erase Supervision (Exact iOS 16.7.16 Only)')
-        self.label('EXPERIMENTAL LAB — EXACT iOS 16.7.16 ONLY (iPhone 8). SEPARATE FROM BUILD 24. NOT YET VERIFIED ON PHYSICAL HARDWARE.', 11, RED, True)
+        self.title('Experimental LAB: No-Erase Supervision (iPhone 8 / Exact iOS 16.7.16 Only)')
+        self.label('EXPERIMENTAL LAB — iPhone 8 (iPhone10,1 / iPhone10,4) + EXACT iOS 16.7.16 ONLY. SEPARATE FROM BUILD 24. NOT YET VERIFIED ON PHYSICAL HARDWARE.', 11, RED, True)
         ci = pf_report['case_info']
         self.label(ci['title'], 13, DARK, True)
         self.label(ci['summary'], 10, INK)
@@ -450,6 +458,7 @@ class App:
             cloud_line = (
                 f"Current CloudConfiguration: IsSupervised={bc['IsSupervised']!r}, "
                 f"Org={bc['OrganizationName']!r}, Source={bc['ConfigurationSource']!r}, "
+                f"Certs={len(bc.get('cert_fingerprints') or [])}, "
                 f"PC cert matches={bc['cert_matches_this_pc']!r}"
             )
         elif pf_report['case'] == no_erase_lab.CASE_1_UNSUPERVISED:
@@ -465,6 +474,7 @@ class App:
         else:
             prof_line = f"Installed profiles: UNREADABLE / SCAN FAILED ({profs.get('error', 'unknown error')}) — NOT treated as zero"
         lines = [
+            f"Device model check: {pf_report['device_model']['message']}",
             f"iOS check: {pf_report['ios']['message']}",
             f"Find My iPhone: {fm_txt}",
             f"Local backup encryption (WillEncrypt): {enc_txt}",
