@@ -64,24 +64,25 @@ class MockLabDevice:
         raise AssertionError('No-erase LAB must NEVER call erase!')
 
 
-class VersionCompatibilityTests(unittest.TestCase):
-    def test_ios_16_7_16_is_target(self):
+class VersionCompatibilityTests(unittest.IsolatedAsyncioTestCase):
+    def test_exact_ios_16_7_16_is_only_allowed_version(self):
         r = lab.check_ios_version('16.7.16')
         self.assertTrue(r['ok'])
-        self.assertEqual(r['tier'], 'target_ios16')
+        self.assertEqual(r['tier'], 'target_ios16_7_16')
         self.assertEqual(r['parsed'], (16, 7, 16))
+        r_ws = lab.check_ios_version('  16.7.16  ')
+        self.assertTrue(r_ws['ok'])
 
-    def test_ios_16_0_and_15_allowed(self):
-        self.assertEqual(lab.check_ios_version('16.0')['tier'], 'target_ios16')
-        r15 = lab.check_ios_version('15.8.3')
-        self.assertTrue(r15['ok'])
-        self.assertEqual(r15['tier'], 'ios15_warn')
-
-    def test_ios_17_to_26_warns(self):
-        for v in ('17.2.1', '18.5', '26.1'):
+    def test_other_ios16_and_ios15_refused(self):
+        for v in ('16.0', '16.7', '16.7.15', '16.7.17', '16.7.16.1', '16.7.16-beta', '15.0', '15.8.3'):
             r = lab.check_ios_version(v)
-            self.assertTrue(r['ok'])
-            self.assertEqual(r['tier'], 'ios17_26_warn')
+            self.assertFalse(r['ok'], f'Expected {v!r} to be refused')
+
+    def test_ios_17_to_26_refused(self):
+        for v in ('17.0', '17.2.1', '18.5', '26.1'):
+            r = lab.check_ios_version(v)
+            self.assertFalse(r['ok'], f'Expected {v!r} to be refused')
+            self.assertEqual(r['tier'], 'unsupported_ios_version')
 
     def test_ios_27_plus_hard_blocked(self):
         for v in ('27.0', '27.1.2', '28.0'):
@@ -94,6 +95,30 @@ class VersionCompatibilityTests(unittest.TestCase):
         self.assertFalse(lab.check_ios_version('')['ok'])
         self.assertFalse(lab.check_ios_version(None)['ok'])
         self.assertFalse(lab.check_ios_version('invalid')['ok'])
+
+    async def test_live_mode_refuses_every_non_16_7_16_version(self):
+        empty_profs = {'OrderedIdentifiers': [], 'ProfileMetadata': {}}
+        pf_ok = {'encrypted': False, 'space': 'ok', 'space_msg': '30 GB free', 'backups': []}
+        for bad_ios in ('15.8.3', '16.7.15', '16.7.17', '17.2.1', '18.5', '26.1', '27.0'):
+            info = {'serial': '00008020-VERGATE', 'model': 'iPhone 8', 'ios': bad_ios, 'name': 'Test', 'supervised': False}
+            pf = lab.evaluate_preflight(info, pf_ok, {}, empty_profs, False, 90, True, False)
+            self.assertFalse(pf['can_proceed'], f'Preflight must block iOS {bad_ios}')
+            dev = MockLabDevice(serial=info['serial'], supervised=False)
+            with self.assertRaises(lab.LabError):
+                await lab.run_no_erase_lab(
+                    dev, info,
+                    {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                    lambda *a: None, preflight_override=pf,
+                )
+            # Even if preflight_override were tampered to can_proceed=True, live mode still refuses
+            tampered_pf = dict(pf, can_proceed=True, blockers=[])
+            with self.assertRaises(lab.LabError):
+                await lab.run_no_erase_lab(
+                    dev, info,
+                    {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                    lambda *a: None, preflight_override=tampered_pf,
+                )
+            self.assertEqual(dev.ops, [], f'No USB ops allowed when refusing iOS {bad_ios}')
 
 
 class MbdbAndKeybagTests(unittest.TestCase):
@@ -139,6 +164,11 @@ class MbdbAndKeybagTests(unittest.TestCase):
             self.assertEqual(lab.extract_backup_keybag(root, 'UDID1'), kb)
             enc_root = _make_verified_backup_fixture(Path(td) / 'enc', 'UDID2', encrypted=True, keybag=kb)
             self.assertIsNone(lab.extract_backup_keybag(enc_root, 'UDID2'))
+            # Different UDID must NEVER reuse UDID1's KeyBag
+            self.assertIsNone(lab.extract_backup_keybag(root, 'DIFFERENT-UDID'))
+            # Invalid/missing KeyBag bytes rejected
+            bad_root = _make_verified_backup_fixture(Path(td) / 'bad', 'UDID3', encrypted=False, keybag=b'not-a-tlv')
+            self.assertIsNone(lab.extract_backup_keybag(bad_root, 'UDID3'))
 
 
 class SeedBuilderTests(unittest.TestCase):
@@ -175,6 +205,18 @@ class SeedBuilderTests(unittest.TestCase):
             (seed_root / udid / fid).write_bytes(b'corrupted')
             with self.assertRaises(lab.LabError):
                 lab.verify_seed_backup(seed_root, udid, key1)
+
+    def test_build_seed_refuses_synthetic_keybag_when_disallowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            key = _make_keybag_pem(t)
+            with self.assertRaises(lab.LabError):
+                lab.build_supervision_seed(t / 's1', 'UDID-NO-SYN', key, device_keybag=None, allow_synthetic_keybag=False)
+            with self.assertRaises(lab.LabError):
+                lab.build_supervision_seed(t / 's2', 'UDID-BAD-KB', key, device_keybag=b'corrupt', allow_synthetic_keybag=False)
+            # Offline/dry-run default still permits synthetic KeyBag
+            meta = lab.build_supervision_seed(t / 's3', 'UDID-DRY', key, device_keybag=None, allow_synthetic_keybag=True)
+            self.assertEqual(meta['keybag_source'], 'minimal_tlv_fallback')
 
 
 class Case1UnsupervisedTests(unittest.IsolatedAsyncioTestCase):
@@ -334,6 +376,66 @@ class Case1UnsupervisedTests(unittest.IsolatedAsyncioTestCase):
                     )
             self.assertEqual(dev_swap.ops, ['find', 'backup', 'find'])
 
+    async def test_live_mode_requires_real_device_keybag_and_refuses_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            key = _make_keybag_pem(t)
+            info = self._case1_info()
+            empty_profs = {'OrderedIdentifiers': [], 'ProfileMetadata': {}}
+            pf = lab.evaluate_preflight(info, self._case1_pf(), {}, empty_profs, False, 80, True, False)
+            self.assertTrue(pf['can_proceed'])
+
+            # Sub-case A: safety backup has invalid/corrupted BackupKeyBag -> stops BEFORE restore
+            bad_broot = _make_verified_backup_fixture(t / 'bad_kb', info['serial'], encrypted=False, keybag=b'corrupted-keybag')
+            dev1 = MockLabDevice(serial=info['serial'], supervised=False, backup_root=bad_broot)
+            restore_called = []
+            async def forbidden_apply(*a, **kw):
+                restore_called.append(True)
+                return {'restored': True}
+
+            with patch.object(usb, 'get_identity', return_value=key), patch.object(lab, 'lab_state_path', return_value=t / 's_kb1.json'):
+                with self.assertRaises(lab.LabError) as ctx:
+                    await lab.run_no_erase_lab(
+                        dev1, info,
+                        {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                        lambda *a: None, preflight_override=pf, apply_seed_fn=forbidden_apply,
+                    )
+            self.assertIn('BackupKeyBag', str(ctx.exception))
+            self.assertEqual(restore_called, [])
+            self.assertEqual(dev1.ops, ['find', 'backup'])
+
+            # Sub-case B: safety backup missing BackupKeyBag key completely -> stops BEFORE restore
+            no_kb_root = _make_verified_backup_fixture(t / 'no_kb', info['serial'], encrypted=False)
+            (no_kb_root / info['serial'] / 'Manifest.plist').write_bytes(plistlib.dumps({'IsEncrypted': False}))
+            dev2 = MockLabDevice(serial=info['serial'], supervised=False, backup_root=no_kb_root)
+            with patch.object(usb, 'get_identity', return_value=key), patch.object(lab, 'lab_state_path', return_value=t / 's_kb2.json'):
+                with self.assertRaises(lab.LabError):
+                    await lab.run_no_erase_lab(
+                        dev2, info,
+                        {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                        lambda *a: None, preflight_override=pf, apply_seed_fn=forbidden_apply,
+                    )
+            self.assertEqual(restore_called, [])
+            self.assertEqual(dev2.ops, ['find', 'backup'])
+
+            # Sub-case C: even if build_supervision_seed returned minimal_tlv_fallback, run_no_erase_lab refuses before restore
+            good_broot = _make_verified_backup_fixture(t / 'good_kb', info['serial'], encrypted=False)
+            dev3 = MockLabDevice(serial=info['serial'], supervised=False, backup_root=good_broot)
+            real_build = lab.build_supervision_seed
+            def fake_fallback_seed(*a, **kw):
+                meta = real_build(*a, **kw)
+                meta['keybag_source'] = 'minimal_tlv_fallback'
+                return meta
+            with patch.object(usb, 'get_identity', return_value=key),                  patch.object(lab, 'lab_state_path', return_value=t / 's_kb3.json'),                  patch.object(lab, 'build_supervision_seed', side_effect=fake_fallback_seed):
+                with self.assertRaises(lab.LabError) as ctx3:
+                    await lab.run_no_erase_lab(
+                        dev3, info,
+                        {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_1},
+                        lambda *a: None, preflight_override=pf, apply_seed_fn=forbidden_apply,
+                    )
+            self.assertIn('device_safety_backup', str(ctx3.exception))
+            self.assertEqual(restore_called, [])
+
 
 class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
     def _case2_info(self):
@@ -374,24 +476,49 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
     def _pf_ok(self):
         return {'encrypted': False, 'space': 'ok', 'space_msg': '30 GB free', 'backups': []}
 
+    def _empty_valid_profiles(self):
+        return {'Status': 'Acknowledged', 'OrderedIdentifiers': [], 'ProfileMetadata': {}}
+
     def test_case2_classification_and_specific_blockers(self):
         info = self._case2_info()
-        # Standard Tech Lockdown supervised phone -> Case 2 with warnings (not blocked if pairing/encryption OK)
-        rep = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._tl_profiles(mdm=True), False, 90, True, False)
+        # Case 2 with non-MDM Tech Lockdown filter profile -> allowed with warning
+        rep = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._tl_profiles(mdm=False), False, 90, True, False)
         self.assertTrue(rep['can_proceed'])
         self.assertEqual(rep['case'], lab.CASE_2_REPLACE_EXISTING)
         self.assertEqual(rep['case_info']['confirm_phrase'], lab.PHRASE_CASE_2)
         self.assertTrue(rep['profiles']['tech_lockdown_detected'])
-        self.assertEqual(len(rep['profiles']['mdm_profiles']), 1)
-        self.assertTrue(any('Existing MDM profile' in w for w in rep['warnings']))
+        self.assertEqual(len(rep['profiles']['non_kg_mdm_profiles']), 0)
+        self.assertTrue(any('non-KosherGuard non-MDM profile' in w for w in rep['warnings']))
+
+        # Case 2 with existing non-KosherGuard MDM payload -> HARD BLOCK
+        rep_mdm = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._tl_profiles(mdm=True), False, 90, True, False)
+        self.assertFalse(rep_mdm['can_proceed'])
+        self.assertEqual(len(rep_mdm['profiles']['non_kg_mdm_profiles']), 1)
+        self.assertTrue(any('non-KosherGuard MDM payload' in b and 'existing management provider' in b for b in rep_mdm['blockers']))
+
+        # KosherGuard's own MDM payload is NOT blocked as a non-KosherGuard MDM
+        kg_mdm = {
+            'Status': 'Acknowledged',
+            'OrderedIdentifiers': ['com.kosherguard.mdm'],
+            'ProfileMetadata': {
+                'com.kosherguard.mdm': {
+                    'PayloadDisplayName': 'KosherGuard MDM',
+                    'PayloadOrganization': 'KosherGuard',
+                    'PayloadContent': [{'PayloadType': 'com.apple.mdm'}],
+                }
+            },
+        }
+        rep_kg_mdm = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), kg_mdm, False, 90, True, False)
+        self.assertTrue(rep_kg_mdm['can_proceed'])
+        self.assertEqual(len(rep_kg_mdm['profiles']['non_kg_mdm_profiles']), 0)
 
         # ADE/DEP (ConfigurationSource == 1) -> HARD BLOCK
-        ade = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(ConfigurationSource=1), {}, False, 90, True, False)
+        ade = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(ConfigurationSource=1), self._empty_valid_profiles(), False, 90, True, False)
         self.assertFalse(ade['can_proceed'])
         self.assertTrue(any('ADE' in b or 'DEP' in b for b in ade['blockers']))
 
         # AllowPairing == False -> HARD BLOCK
-        nopair = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(AllowPairing=False), {}, False, 90, True, False)
+        nopair = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(AllowPairing=False), self._empty_valid_profiles(), False, 90, True, False)
         self.assertFalse(nopair['can_proceed'])
         self.assertTrue(any('AllowPairing=False' in b for b in nopair['blockers']))
 
@@ -406,8 +533,115 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any('forceEncryptedBackup' in b for b in prof_enc['blockers']))
 
         # Already KosherGuard on THIS PC -> classified separately
-        already = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(OrganizationName='KosherGuard'), {}, False, 90, True, True)
+        already = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(OrganizationName='KosherGuard'), self._empty_valid_profiles(), False, 90, True, True)
         self.assertEqual(already['case'], lab.CASE_ALREADY_KG)
+
+    async def test_case2_blocks_live_restore_when_non_kg_mdm_installed(self):
+        info = self._case2_info()
+        pf_mdm = lab.evaluate_preflight(info, self._pf_ok(), self._tl_cloud(), self._tl_profiles(mdm=True), False, 90, True, False)
+        self.assertFalse(pf_mdm['can_proceed'])
+        dev = MockLabDevice(serial=info['serial'], supervised=True)
+        with self.assertRaises(lab.LabError) as ctx:
+            await lab.run_no_erase_lab(
+                dev, info,
+                {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_2},
+                lambda *a: None, preflight_override=pf_mdm,
+            )
+        self.assertIn('existing management provider', str(ctx.exception))
+        # Even if preflight_override were tampered to can_proceed=True, live gate still refuses non-KG MDM
+        tampered = dict(pf_mdm, can_proceed=True, blockers=[])
+        with self.assertRaises(lab.LabError):
+            await lab.run_no_erase_lab(
+                dev, info,
+                {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_2},
+                lambda *a: None, preflight_override=tampered,
+            )
+        self.assertEqual(dev.ops, [])
+
+    async def test_case2_fails_closed_on_missing_or_unusable_cloud_config_or_profile_list(self):
+        info = self._case2_info()
+        valid_profs = self._empty_valid_profiles()
+        valid_cloud = self._tl_cloud()
+
+        # Failed/unusable profile_list must NEVER be interpreted as 0 installed profiles
+        for bad_pl in (
+            None,
+            {},
+            [],
+            'error',
+            {'Status': 'Error', 'OrderedIdentifiers': [], 'ProfileMetadata': {}},
+            {'ProfileMetadata': 'not-a-dict'},
+            {'OrderedIdentifiers': 'not-a-list', 'ProfileMetadata': {}},
+            {'OrderedIdentifiers': ['missing.id'], 'ProfileMetadata': {}},
+            {'OrderedIdentifiers': ['bad.meta'], 'ProfileMetadata': {'bad.meta': 'not-a-dict'}},
+            {'OrderedIdentifiers': ['bad.payload'], 'ProfileMetadata': {'bad.payload': {'PayloadContent': 'not-a-list'}}},
+        ):
+            summary = lab.inspect_installed_profiles(bad_pl)
+            self.assertFalse(summary['valid'], f'Expected invalid summary for {bad_pl!r}')
+            self.assertIsNone(summary['count'], f'Failed scan must have count=None (never 0) for {bad_pl!r}')
+            rep = lab.evaluate_preflight(info, self._pf_ok(), valid_cloud, bad_pl, False, 90, True, False)
+            self.assertFalse(rep['can_proceed'], f'Case 2 must block on unusable profile_list {bad_pl!r}')
+            self.assertTrue(any('get_profile_list()' in b for b in rep['blockers']))
+
+        # Failed/unusable cloud_cfg must block Case 2
+        for bad_cloud in (None, {}, [], 'error', {'OrganizationName': 'Tech Lockdown'}, {'IsSupervised': False}):
+            rep = lab.evaluate_preflight(info, self._pf_ok(), bad_cloud, valid_profs, False, 90, True, False)
+            self.assertFalse(rep['can_proceed'], f'Case 2 must block on unusable cloud_cfg {bad_cloud!r}')
+            self.assertTrue(any('get_cloud_configuration()' in b for b in rep['blockers']))
+
+        # Test run_lab_preflight directly when MobileConfigService methods raise exceptions
+        class FakeClient:
+            async def get_value(self, domain=None, key=None):
+                if domain == 'com.apple.fmip':
+                    return False
+                if domain == 'com.apple.mobile.battery':
+                    return {'BatteryCurrentCapacity': 90, 'ExternalConnected': True}
+                return None
+
+        class FakePreflightDev:
+            client = FakeClient()
+            async def preflight(self):
+                return {'encrypted': False, 'space': 'ok', 'space_msg': '30 GB free', 'backups': []}
+
+        import pymobiledevice3.services.mobile_config as mc_mod
+
+        class FailingProfileMC:
+            def __init__(self, *a): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): pass
+            async def get_cloud_configuration(self): return valid_cloud
+            async def get_profile_list(self): raise RuntimeError('GetProfileList USB timeout')
+
+        with patch.object(mc_mod, 'MobileConfigService', FailingProfileMC):
+            pf_fail_prof = await lab.run_lab_preflight(FakePreflightDev(), info)
+        self.assertFalse(pf_fail_prof['can_proceed'])
+        self.assertFalse(pf_fail_prof['profiles']['valid'])
+        self.assertIsNone(pf_fail_prof['profiles']['count'])
+        self.assertTrue(any('get_profile_list()' in b for b in pf_fail_prof['blockers']))
+
+        class FailingCloudMC:
+            def __init__(self, *a): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): pass
+            async def get_cloud_configuration(self): raise RuntimeError('GetCloudConfiguration refused')
+            async def get_profile_list(self): return valid_profs
+
+        with patch.object(mc_mod, 'MobileConfigService', FailingCloudMC):
+            pf_fail_cloud = await lab.run_lab_preflight(FakePreflightDev(), info)
+        self.assertFalse(pf_fail_cloud['can_proceed'])
+        self.assertFalse(pf_fail_cloud['before_cloud']['valid'])
+        self.assertTrue(any('get_cloud_configuration()' in b for b in pf_fail_cloud['blockers']))
+
+        # Live mode refuses both failed preflights with zero USB ops
+        dev = MockLabDevice(serial=info['serial'], supervised=True)
+        for bad_pf in (pf_fail_prof, pf_fail_cloud):
+            with self.assertRaises(lab.LabError):
+                await lab.run_no_erase_lab(
+                    dev, info,
+                    {'dry_run': False, 'consent_checked': True, 'confirm_phrase': lab.PHRASE_CASE_2},
+                    lambda *a: None, preflight_override=bad_pf,
+                )
+        self.assertEqual(dev.ops, [])
 
     async def test_case2_mock_replace_verified_and_reports_remaining_profiles(self):
         with tempfile.TemporaryDirectory() as td:
@@ -512,14 +746,16 @@ class Case2ReplaceExistingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SafetyIsolationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
-    def test_no_erase_calls_anywhere_in_no_erase_lab(self):
+    def test_no_erase_or_silent_profile_removal_anywhere_in_no_erase_lab(self):
         src = (Path(__file__).parents[1] / 'no_erase_lab.py').read_text(encoding='utf-8')
         tree = ast.parse(src)
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 self.assertNotIn('erase', node.attr.lower(), f'Forbidden erase attribute found: {node.attr}')
+                self.assertNotIn('remove_profile', node.attr.lower(), f'Forbidden profile removal attribute found: {node.attr}')
             if isinstance(node, ast.Name):
                 self.assertNotIn('erase_device', node.id.lower())
+                self.assertNotIn('remove_profile', node.id.lower())
 
     def test_separate_state_file_from_build24(self):
         import setup_engine as engine
@@ -560,6 +796,7 @@ class SafetyIsolationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r['passed'])
         self.assertTrue(r['seed_verified'])
         self.assertTrue(r['ios16_supported'])
+        self.assertTrue(r['exact_ios16_7_16_only'])
         self.assertTrue(r['ios27_blocked'])
 
 

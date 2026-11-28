@@ -422,7 +422,7 @@ class App:
             profs = {'OrderedIdentifiers': ['com.techlockdown.profile'], 'ProfileMetadata': {'com.techlockdown.profile': {'PayloadDisplayName': 'Tech Lockdown Profile', 'PayloadOrganization': 'Tech Lockdown', 'PayloadRemovalDisallowed': True, 'PayloadContent': [{'PayloadType': 'com.apple.dnsSettings.managed'}]}}}
             return no_erase_lab.evaluate_preflight(info, {'encrypted': False, 'space': 'ok', 'space_msg': 'Space OK (preview)', 'backups': []}, cloud, profs, False, 85, True, False)
         info = {'name': 'Sample iPhone 8', 'model': 'iPhone 8', 'ios': '16.7.16', 'serial': '00008020-SAMPLECASE1', 'supervised': False}
-        return no_erase_lab.evaluate_preflight(info, {'encrypted': False, 'space': 'ok', 'space_msg': 'Space OK (preview)', 'backups': []}, {}, {}, False, 85, True, False)
+        return no_erase_lab.evaluate_preflight(info, {'encrypted': False, 'space': 'ok', 'space_msg': 'Space OK (preview)', 'backups': []}, {}, {'OrderedIdentifiers': [], 'ProfileMetadata': {}}, False, 85, True, False)
 
     def no_erase_lab_open(self):
         if self.preview:
@@ -433,8 +433,8 @@ class App:
     def no_erase_lab_screen(self, pf_report):
         self.lab_pf = pf_report
         self.clear()
-        self.title('Experimental LAB: No-Erase Supervision (iOS 16.7.16)')
-        self.label('EXPERIMENTAL LAB — SEPARATE FROM BUILD 24 NORMAL SETUP. NOT YET VERIFIED ON PHYSICAL HARDWARE.', 11, RED, True)
+        self.title('Experimental LAB: No-Erase Supervision (Exact iOS 16.7.16 Only)')
+        self.label('EXPERIMENTAL LAB — EXACT iOS 16.7.16 ONLY (iPhone 8). SEPARATE FROM BUILD 24. NOT YET VERIFIED ON PHYSICAL HARDWARE.', 11, RED, True)
         ci = pf_report['case_info']
         self.label(ci['title'], 13, DARK, True)
         self.label(ci['summary'], 10, INK)
@@ -446,16 +446,34 @@ class App:
         batt = pf_report['battery_pct']
         batt_txt = f"{batt}% ({'charging' if pf_report['battery_charging'] else 'unplugged'})" if batt is not None else 'Unreadable'
         bc = pf_report['before_cloud']
+        if bc.get('valid'):
+            cloud_line = (
+                f"Current CloudConfiguration: IsSupervised={bc['IsSupervised']!r}, "
+                f"Org={bc['OrganizationName']!r}, Source={bc['ConfigurationSource']!r}, "
+                f"PC cert matches={bc['cert_matches_this_pc']!r}"
+            )
+        elif pf_report['case'] == no_erase_lab.CASE_1_UNSUPERVISED:
+            cloud_line = f"Current CloudConfiguration: None (unsupervised)"
+        else:
+            cloud_line = f"Current CloudConfiguration: UNREADABLE / MISSING ({bc.get('error', 'unavailable')})"
+        profs = pf_report['profiles']
+        if profs.get('valid'):
+            prof_line = (
+                f"Installed non-KosherGuard profiles: {len(profs['non_kg_profiles'])} "
+                f"(non-KosherGuard MDM payloads: {len(profs.get('non_kg_mdm_profiles', []))})"
+            )
+        else:
+            prof_line = f"Installed profiles: UNREADABLE / SCAN FAILED ({profs.get('error', 'unknown error')}) — NOT treated as zero"
         lines = [
             f"iOS check: {pf_report['ios']['message']}",
             f"Find My iPhone: {fm_txt}",
             f"Local backup encryption (WillEncrypt): {enc_txt}",
             f"Battery: {batt_txt}",
             f"PC disk space: {pf_report['space_msg'] or pf_report['space']}",
-            f"Current CloudConfiguration: IsSupervised={bc['IsSupervised']!r}, Org={bc['OrganizationName']!r}, Source={bc['ConfigurationSource']!r}, PC cert matches={bc['cert_matches_this_pc']!r}",
-            f"Installed non-KosherGuard profiles: {len(pf_report['profiles']['non_kg_profiles'])} (MDM profiles: {len(pf_report['profiles']['mdm_profiles'])})",
+            cloud_line,
+            prof_line,
         ]
-        for p in pf_report['profiles']['non_kg_profiles']:
+        for p in profs['non_kg_profiles']:
             flags = []
             if p['has_mdm']: flags.append('MDM')
             if p['removal_disallowed']: flags.append('RemovalDisallowed')
@@ -481,7 +499,7 @@ class App:
 
         if pf_report['can_proceed'] and ci.get('confirm_phrase'):
             self.check(
-                'I understand this is an unverified experimental no-erase LAB, a full verified safety backup will be made first, and no phone erase will be run.',
+                'I understand this is an unverified experimental no-erase LAB for exact iOS 16.7.16 only, a full verified unencrypted safety backup (with real device KeyBag) will be made first, and no phone erase will be run.',
                 self.lab_consent,
             )
             if fm is None:
