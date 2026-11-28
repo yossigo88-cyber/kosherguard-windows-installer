@@ -1,0 +1,1451 @@
+"""Experimental LAB: No-erase iPhone supervision for iOS 16.7.16 (clean-room).
+
+Strictly isolated from Build 24's normal setup flow and MDM implementation.
+Never calls device erase. Explicitly distinguishes two technical cases:
+
+  - Case 1 (case1_unsupervised): Supervising an UNSUPERVISED iPhone (target:
+    iPhone 8, iOS 16.7.16) without erasing user data.
+  - Case 2 (case2_replace_existing): Attempting to REPLACE existing supervision
+    (e.g., Tech Lockdown) with KosherGuard supervision without erasing user data.
+
+Clean-room implementation built from public Apple MobileBackup2 / Manifest.mbdb
+v5.0 / KeyBag TLV specifications and Build 24's existing usb_engine primitives.
+Hardware validation on a real iPhone 8 (iOS 16.7.16) is REQUIRED before claiming
+either case works on physical devices.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import os
+import plistlib
+import re
+import shutil
+import struct
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+from uuid import uuid4
+
+import usb_engine as usb
+
+LAB_VERSION = 'ios16-no-erase-lab-1'
+TARGET_DEVICE_NOTE = 'iPhone 8, iOS 16.7.16'
+
+# Case identifiers
+CASE_1_UNSUPERVISED = 'case1_unsupervised'
+CASE_2_REPLACE_EXISTING = 'case2_replace_existing'
+CASE_ALREADY_KG = 'already_kosherguard_this_pc'
+CASE_UNKNOWN = 'unknown_supervision'
+
+# Separate confirmation phrases (never shared with ERASE)
+PHRASE_CASE_1 = 'LAB CASE 1'
+PHRASE_CASE_2 = 'LAB CASE 2'
+PHRASE_RESTORE_SAFETY = 'RESTORE SAFETY BACKUP'
+
+# Public Apple MobileBackup2 domain & paths
+CONFIG_PROFILES_DOMAIN = 'SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles'
+CLOUD_CONFIG_RELPATH = 'Library/ConfigurationProfiles/CloudConfigurationDetails.plist'
+MANAGED_PREFS_DOMAIN = 'ManagedPreferencesDomain'
+PURPLEBUDDY_RELPATH = 'mobile/com.apple.purplebuddy.plist'
+
+# Apple Manifest.mbdb binary header (public iTunes Backup v2.4 / mbdb v5.0 wire spec)
+MBDB_MAGIC = b'mbdb\x05\x00'
+MBDB_NULL = 0xFFFF
+MODE_DIR = 0o040755
+MODE_FILE = 0o100644
+DEFAULT_UID = 501
+DEFAULT_GID = 501
+PROTECTION_CLASS_AFTER_FIRST_UNLOCK = 4
+
+# Battery thresholds
+MIN_BATTERY_UNPLUGGED = 50
+MIN_BATTERY_CHARGING = 20
+
+# Reconnect & pairing timing
+LAB_RECONNECT_TIMEOUT = 300
+LAB_RECONNECT_POLL = 3
+
+
+class LabError(usb.SetupError):
+    """Error raised by the experimental no-erase supervision LAB."""
+
+
+def lab_state_path() -> Path:
+    """Separate state file so Build 24's setup-state.json is never modified."""
+    return usb.log_path().parent / 'lab-no-erase-state.json'
+
+
+def save_lab_state(data: dict) -> None:
+    p = lab_state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(data)
+    payload['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    p.write_text(json.dumps(payload, indent=2, default=str), encoding='utf-8')
+
+
+def load_lab_state() -> dict:
+    p = lab_state_path()
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# 1. iOS version compatibility gate (specifically targeting iOS 16.7.16)
+# ---------------------------------------------------------------------------
+
+def parse_ios_version(version_str: str | None) -> tuple[int, ...] | None:
+    if not version_str or not isinstance(version_str, str):
+        return None
+    m = re.match(r'^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?', version_str.strip())
+    if not m:
+        return None
+    parts = [int(x) for x in m.groups() if x is not None]
+    return tuple(parts)
+
+
+def check_ios_version(version_str: str | None) -> dict:
+    """Evaluate iOS version compatibility for partial-backup no-erase supervision."""
+    parsed = parse_ios_version(version_str)
+    if not parsed:
+        return {
+            'ok': False,
+            'tier': 'unreadable',
+            'version': version_str or '',
+            'parsed': None,
+            'message': f'Could not read iOS version ({version_str!r}). Refusing no-erase restore.',
+        }
+    major = parsed[0]
+    if major == 16:
+        return {
+            'ok': True,
+            'tier': 'target_ios16',
+            'version': version_str.strip(),
+            'parsed': parsed,
+            'message': (
+                f'iOS {version_str.strip()} is in the iOS 16 target family (designed for '
+                f'{TARGET_DEVICE_NOTE}). Partial MobileBackup2 RestoreSystemFiles=True '
+                'method applies; physical hardware verification is still required.'
+            ),
+        }
+    if major == 15:
+        return {
+            'ok': True,
+            'tier': 'ios15_warn',
+            'version': version_str.strip(),
+            'parsed': parsed,
+            'message': (
+                f'iOS {version_str.strip()} is older than target iOS 16.7.16. Partial backup '
+                'supervision is historically compatible on iOS 15, but untested here.'
+            ),
+        }
+    if 17 <= major <= 26:
+        return {
+            'ok': True,
+            'tier': 'ios17_26_warn',
+            'version': version_str.strip(),
+            'parsed': parsed,
+            'message': (
+                f'iOS {version_str.strip()} detected (outside iOS 16.7.16 target). '
+                'Note: iOS 17.2+ may display "iPhone Partially Set Up" if purplebuddy '
+                'skip fails — NEVER tap "Erase and Start Over"; tap "Continue with Partial Setup".'
+            ),
+        }
+    if major >= 27:
+        return {
+            'ok': False,
+            'tier': 'ios27_unsupported',
+            'version': version_str.strip(),
+            'parsed': parsed,
+            'message': (
+                f'iOS {version_str.strip()} is BLOCKED: starting in iOS 27, Apple no longer '
+                'restores supervision flags from backup CloudConfigurationDetails.plist, and '
+                'RestoreSystemFiles=True risks data loss/Apple Account sign-out.'
+            ),
+        }
+    return {
+        'ok': False,
+        'tier': 'too_old',
+        'version': version_str.strip(),
+        'parsed': parsed,
+        'message': f'iOS {version_str.strip()} is older than supported range (iOS 15–26). Refused.',
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Clean-room Apple Manifest.mbdb (v5.0) binary writer & round-trip parser
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MbdbEntry:
+    domain: str
+    path: str
+    mode: int
+    data_hash: bytes | None = None
+    file_len: int = 0
+    uid: int = DEFAULT_UID
+    gid: int = DEFAULT_GID
+    mtime: int = 0
+    atime: int = 0
+    ctime: int = 0
+    inode: int = 0
+    flag: int = 0
+    link_target: bytes | None = None
+    encryption_key: bytes | None = None
+    properties: tuple[tuple[bytes, bytes], ...] = ()
+
+    @property
+    def is_dir(self) -> bool:
+        return (self.mode & 0o170000) == 0o040000
+
+    @property
+    def file_id(self) -> str:
+        return hashlib.sha1(f'{self.domain}-{self.path}'.encode('utf-8')).hexdigest()
+
+
+def _pack_mbdb_bytes(buf: bytearray, raw: bytes | None) -> None:
+    if raw is None:
+        buf.extend(struct.pack('>H', MBDB_NULL))
+    else:
+        if len(raw) >= MBDB_NULL:
+            raise LabError(f'MBDB field exceeds uint16 max ({len(raw)} bytes)')
+        buf.extend(struct.pack('>H', len(raw)))
+        buf.extend(raw)
+
+
+def _pack_mbdb_str(buf: bytearray, text: str | None) -> None:
+    _pack_mbdb_bytes(buf, None if text is None else text.encode('utf-8'))
+
+
+def encode_mbdb(entries: list[MbdbEntry]) -> bytes:
+    """Encode a list of MbdbEntry records into Apple's Manifest.mbdb binary format."""
+    out = bytearray(MBDB_MAGIC)
+    for e in entries:
+        _pack_mbdb_str(out, e.domain)
+        _pack_mbdb_str(out, e.path)
+        _pack_mbdb_bytes(out, e.link_target)
+        _pack_mbdb_bytes(out, e.data_hash)
+        _pack_mbdb_bytes(out, e.encryption_key)
+        out.extend(struct.pack(
+            '>HQIIIIIQBB',
+            e.mode,
+            e.inode,
+            e.uid,
+            e.gid,
+            e.mtime,
+            e.atime,
+            e.ctime,
+            e.file_len,
+            e.flag,
+            len(e.properties),
+        ))
+        for k, v in e.properties:
+            _pack_mbdb_bytes(out, k)
+            _pack_mbdb_bytes(out, v)
+    return bytes(out)
+
+
+def _unpack_mbdb_bytes(data: bytes, offset: int) -> tuple[bytes | None, int]:
+    if offset + 2 > len(data):
+        raise LabError('Truncated Manifest.mbdb length prefix')
+    (length,) = struct.unpack_from('>H', data, offset)
+    offset += 2
+    if length == MBDB_NULL:
+        return None, offset
+    if offset + length > len(data):
+        raise LabError('Truncated Manifest.mbdb field payload')
+    return data[offset:offset + length], offset + length
+
+
+def parse_mbdb(data: bytes) -> list[MbdbEntry]:
+    """Parse Apple's Manifest.mbdb binary format for self-verification and tests."""
+    if len(data) < len(MBDB_MAGIC) or data[:len(MBDB_MAGIC)] != MBDB_MAGIC:
+        raise LabError('Invalid Manifest.mbdb header (expected mbdb\x05\x00)')
+    offset = len(MBDB_MAGIC)
+    entries: list[MbdbEntry] = []
+    while offset < len(data):
+        dom_b, offset = _unpack_mbdb_bytes(data, offset)
+        path_b, offset = _unpack_mbdb_bytes(data, offset)
+        link_b, offset = _unpack_mbdb_bytes(data, offset)
+        hash_b, offset = _unpack_mbdb_bytes(data, offset)
+        key_b, offset = _unpack_mbdb_bytes(data, offset)
+        fixed_fmt = '>HQIIIIIQBB'
+        fixed_sz = struct.calcsize(fixed_fmt)
+        if offset + fixed_sz > len(data):
+            raise LabError('Truncated Manifest.mbdb metadata block')
+        mode, inode, uid, gid, mtime, atime, ctime, file_len, flag, nprops = struct.unpack_from(
+            fixed_fmt, data, offset
+        )
+        offset += fixed_sz
+        props = []
+        for _ in range(nprops):
+            pk, offset = _unpack_mbdb_bytes(data, offset)
+            pv, offset = _unpack_mbdb_bytes(data, offset)
+            props.append((pk or b'', pv or b''))
+        entries.append(MbdbEntry(
+            domain='' if dom_b is None else dom_b.decode('utf-8'),
+            path='' if path_b is None else path_b.decode('utf-8'),
+            mode=mode,
+            data_hash=hash_b,
+            file_len=file_len,
+            uid=uid,
+            gid=gid,
+            mtime=mtime,
+            atime=atime,
+            ctime=ctime,
+            inode=inode,
+            flag=flag,
+            link_target=link_b,
+            encryption_key=key_b,
+            properties=tuple(props),
+        ))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# 3. Clean-room Apple KeyBag TLV helpers (prefer real device keybag)
+# ---------------------------------------------------------------------------
+
+def _tlv(tag: bytes, val: bytes | int) -> bytes:
+    if len(tag) != 4:
+        raise ValueError('KeyBag TLV tag must be 4 bytes')
+    if isinstance(val, int):
+        payload = struct.pack('>I', val)
+    else:
+        payload = val
+    return tag + struct.pack('>I', len(payload)) + payload
+
+
+def build_minimal_keybag(seed_uuid: bytes | None = None) -> bytes:
+    """Build a minimal syntactically valid unencrypted Apple BackupKeyBag (TLV).
+
+    Used only as fallback when no unencrypted BackupKeyBag was extracted from
+    the device's own verified safety backup.
+    """
+    bag_uuid = seed_uuid if (seed_uuid and len(seed_uuid) == 16) else uuid4().bytes
+    parts = [
+        _tlv(b'VERS', 3),
+        _tlv(b'TYPE', 1),  # 1 = Backup KeyBag
+        _tlv(b'UUID', bag_uuid),
+        _tlv(b'HMCK', b'\x00' * 40),
+        _tlv(b'WRAP', 0),
+        _tlv(b'SALT', b'\x00' * 20),
+        _tlv(b'ITER', 10000),
+    ]
+    # Standard protection classes 1..11 (unwrapped)
+    for cls_id in range(1, 12):
+        parts.extend([
+            _tlv(b'UUID', hashlib.sha256(bag_uuid + bytes([cls_id])).digest()[:16]),
+            _tlv(b'CLAS', cls_id),
+            _tlv(b'WRAP', 0),
+            _tlv(b'KTYP', 0),
+            _tlv(b'WPKY', b'\x00' * 32),
+        ])
+    return b''.join(parts)
+
+
+def validate_keybag_tlv(raw: bytes) -> bool:
+    """Verify raw bytes parse cleanly as an Apple KeyBag TLV stream with VERS & TYPE."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 24:
+        return False
+    offset = 0
+    tags = set()
+    while offset < len(raw):
+        if offset + 8 > len(raw):
+            return False
+        tag = bytes(raw[offset:offset + 4])
+        (size,) = struct.unpack_from('>I', raw, offset + 4)
+        offset += 8
+        if offset + size > len(raw):
+            return False
+        tags.add(tag)
+        offset += size
+    return b'VERS' in tags and b'TYPE' in tags and b'UUID' in tags
+
+
+def extract_backup_keybag(safety_backup_dir: str | Path | None, udid: str | None = None) -> bytes | None:
+    """Extract the target iPhone's real unencrypted BackupKeyBag from its verified safety backup."""
+    if not safety_backup_dir:
+        return None
+    try:
+        dd = usb._device_dir(Path(safety_backup_dir), udid)
+        manifest = usb._read_manifest_plist(dd)
+        if manifest.get('IsEncrypted'):
+            return None
+        kb = manifest.get('BackupKeyBag')
+        if isinstance(kb, (bytes, bytearray)) and validate_keybag_tlv(bytes(kb)):
+            return bytes(kb)
+    except Exception as exc:
+        usb.log('lab: could not extract BackupKeyBag from safety backup: ' + usb.describe_error(exc))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 4. Partial supervision seed builder & strict self-verifier
+# ---------------------------------------------------------------------------
+
+def build_cloud_config_payload(organization: str, keybag_file: str | Path, magic: str | None = None) -> dict:
+    """Build CloudConfigurationDetails.plist dict for no-erase iOS 16 supervision."""
+    cfg = usb.cloud_configuration(organization, keybag_file, show_restore=False, magic=magic)
+    # Explicitly assert mandatory flags so Setup Assistant never hangs
+    cfg['IsSupervised'] = True
+    cfg['AllowPairing'] = True
+    cfg['CloudConfigurationUIComplete'] = True
+    cfg['ConfigurationWasApplied'] = True
+    cfg['PostSetupProfileWasInstalled'] = True
+    cfg['OrganizationName'] = organization
+    return cfg
+
+
+def build_purplebuddy_payload() -> dict:
+    """Build ManagedPreferencesDomain/mobile/com.apple.purplebuddy.plist skip flags."""
+    return {
+        'SetupDone': True,
+        'SetupFinishedAllSteps': True,
+    }
+
+
+def _directory_chain(relpath: str) -> list[str]:
+    """Return sorted parent directory paths including root '' for Manifest.mbdb."""
+    dirs = ['']
+    parts = [p for p in relpath.split('/') if p]
+    for i in range(1, len(parts)):
+        dirs.append('/'.join(parts[:i]))
+    return dirs
+
+
+def build_supervision_seed(
+    seed_root: str | Path,
+    udid: str,
+    keybag_file: str | Path,
+    organization: str = usb.ORG,
+    include_purplebuddy: bool = True,
+    device_keybag: bytes | None = None,
+    magic: str | None = None,
+) -> dict:
+    """Create a minimal synthetic MobileBackup2 (v2.4 / Manifest.mbdb) supervision seed.
+
+    Contains ONLY:
+      1. SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles
+         -> Library/ConfigurationProfiles/CloudConfigurationDetails.plist
+      2. (Optional, default True) ManagedPreferencesDomain
+         -> mobile/com.apple.purplebuddy.plist
+      3. Manifest.mbdb, Status.plist (IsFullBackup=False, Version=2.4),
+         Manifest.plist (IsEncrypted=False, SystemDomainsVersion=20.0, Version=9.1),
+         Info.plist ({} - intentionally no Applications key).
+    """
+    if not udid or not str(udid).strip():
+        raise LabError('UDID is required to build the partial supervision seed.')
+    seed_root = Path(seed_root)
+    dd = seed_root / str(udid)
+    if dd.exists():
+        shutil.rmtree(dd)
+    dd.mkdir(parents=True, exist_ok=True)
+
+    now_ts = int(time.time())
+    cloud_cfg = build_cloud_config_payload(organization, keybag_file, magic=magic)
+    cloud_bytes = plistlib.dumps(cloud_cfg, fmt=plistlib.FMT_XML)
+
+    files_to_write: list[tuple[str, str, bytes]] = [
+        (CONFIG_PROFILES_DOMAIN, CLOUD_CONFIG_RELPATH, cloud_bytes),
+    ]
+    if include_purplebuddy:
+        pb_bytes = plistlib.dumps(build_purplebuddy_payload(), fmt=plistlib.FMT_XML)
+        files_to_write.append((MANAGED_PREFS_DOMAIN, PURPLEBUDDY_RELPATH, pb_bytes))
+
+    entries: list[MbdbEntry] = []
+    seen_dirs: set[tuple[str, str]] = set()
+    written_files: list[dict] = []
+
+    for domain, relpath, content in files_to_write:
+        for dpath in _directory_chain(relpath):
+            if (domain, dpath) not in seen_dirs:
+                seen_dirs.add((domain, dpath))
+                entries.append(MbdbEntry(
+                    domain=domain,
+                    path=dpath,
+                    mode=MODE_DIR,
+                    data_hash=None,
+                    file_len=0,
+                    mtime=now_ts,
+                    atime=now_ts,
+                    ctime=now_ts,
+                    flag=0,
+                ))
+        sha1_raw = hashlib.sha1(content).digest()
+        entry = MbdbEntry(
+            domain=domain,
+            path=relpath,
+            mode=MODE_FILE,
+            data_hash=sha1_raw,
+            file_len=len(content),
+            mtime=now_ts,
+            atime=now_ts,
+            ctime=now_ts,
+            flag=PROTECTION_CLASS_AFTER_FIRST_UNLOCK,
+        )
+        entries.append(entry)
+        (dd / entry.file_id).write_bytes(content)
+        written_files.append({
+            'domain': domain,
+            'path': relpath,
+            'file_id': entry.file_id,
+            'size': len(content),
+            'sha1': sha1_raw.hex(),
+        })
+
+    mbdb_raw = encode_mbdb(entries)
+    (dd / 'Manifest.mbdb').write_bytes(mbdb_raw)
+
+    kb_bytes = device_keybag if (device_keybag and validate_keybag_tlv(device_keybag)) else build_minimal_keybag()
+    kb_source = 'device_safety_backup' if (device_keybag and validate_keybag_tlv(device_keybag)) else 'minimal_tlv_fallback'
+
+    status_plist = {
+        'BackupState': 'new',
+        'Date': datetime(1970, 1, 1),
+        'IsFullBackup': False,
+        'SnapshotState': 'finished',
+        'UUID': str(uuid4()).upper(),
+        'Version': '2.4',
+    }
+    manifest_plist = {
+        'BackupKeyBag': kb_bytes,
+        'IsEncrypted': False,
+        'Lockdown': {},
+        'SystemDomainsVersion': '20.0',
+        'Version': '9.1',
+    }
+    info_plist: dict[str, Any] = {}
+
+    (dd / 'Status.plist').write_bytes(plistlib.dumps(status_plist, fmt=plistlib.FMT_BINARY))
+    (dd / 'Manifest.plist').write_bytes(plistlib.dumps(manifest_plist, fmt=plistlib.FMT_BINARY))
+    (dd / 'Info.plist').write_bytes(plistlib.dumps(info_plist, fmt=plistlib.FMT_XML))
+
+    return {
+        'seed_root': str(seed_root),
+        'device_dir': str(dd),
+        'udid': str(udid),
+        'organization': organization,
+        'include_purplebuddy': include_purplebuddy,
+        'keybag_source': kb_source,
+        'entries': len(entries),
+        'files': written_files,
+        'cloud_config_summary': usb.summarize_cloud(cloud_cfg),
+    }
+
+
+def verify_seed_backup(
+    seed_root: str | Path,
+    udid: str,
+    keybag_file: str | Path,
+    expected_org: str = usb.ORG,
+) -> dict:
+    """Strictly verify the generated partial backup seed BEFORE sending it to any iPhone."""
+    dd = Path(seed_root) / str(udid)
+    for name in ('Status.plist', 'Manifest.plist', 'Info.plist', 'Manifest.mbdb'):
+        f = dd / name
+        if not f.is_file() or f.stat().st_size == 0:
+            raise LabError(f'Seed verification failed: {name} is missing or empty.')
+
+    status = plistlib.loads((dd / 'Status.plist').read_bytes())
+    if status.get('SnapshotState') != 'finished':
+        raise LabError(f"Seed verification failed: Status.plist SnapshotState={status.get('SnapshotState')!r}")
+    if status.get('IsFullBackup') is not False:
+        raise LabError('Seed verification failed: IsFullBackup must be False for partial restore.')
+    if str(status.get('Version')) != '2.4':
+        raise LabError(f"Seed verification failed: unexpected Status.plist Version={status.get('Version')!r}")
+
+    manifest = plistlib.loads((dd / 'Manifest.plist').read_bytes())
+    if manifest.get('IsEncrypted') is not False:
+        raise LabError('Seed verification failed: partial seed must be unencrypted.')
+    if not validate_keybag_tlv(manifest.get('BackupKeyBag', b'')):
+        raise LabError('Seed verification failed: Manifest.plist BackupKeyBag failed TLV check.')
+
+    info = plistlib.loads((dd / 'Info.plist').read_bytes())
+    if 'Applications' in info:
+        raise LabError('Seed verification failed: Info.plist must NOT contain Applications key.')
+
+    entries = parse_mbdb((dd / 'Manifest.mbdb').read_bytes())
+    file_entries = [e for e in entries if not e.is_dir]
+    if not file_entries:
+        raise LabError('Seed verification failed: Manifest.mbdb contains no files.')
+
+    cloud_found = False
+    purplebuddy_found = False
+    for e in file_entries:
+        disk_file = dd / e.file_id
+        if not disk_file.is_file():
+            raise LabError(f'Seed verification failed: missing payload file {e.file_id} for {e.domain}/{e.path}')
+        raw = disk_file.read_bytes()
+        if len(raw) != e.file_len:
+            raise LabError(f'Seed verification failed: size mismatch for {e.path}')
+        if hashlib.sha1(raw).digest() != e.data_hash:
+            raise LabError(f'Seed verification failed: SHA-1 mismatch for {e.path}')
+        if e.domain == CONFIG_PROFILES_DOMAIN and e.path == CLOUD_CONFIG_RELPATH:
+            cfg = plistlib.loads(raw)
+            if cfg.get('IsSupervised') is not True:
+                raise LabError('Seed verification failed: CloudConfigurationDetails IsSupervised is not True.')
+            if cfg.get('OrganizationName') != expected_org:
+                raise LabError(f"Seed verification failed: OrganizationName={cfg.get('OrganizationName')!r}")
+            if cfg.get('CloudConfigurationUIComplete') is not True:
+                raise LabError('Seed verification failed: CloudConfigurationUIComplete must be True.')
+            if cfg.get('AllowPairing') is not True:
+                raise LabError('Seed verification failed: AllowPairing must be True.')
+            if usb._cert_matches(cfg, keybag_file) is not True:
+                raise LabError('Seed verification failed: SupervisorHostCertificates does not match PC identity.')
+            cloud_found = True
+        if e.domain == MANAGED_PREFS_DOMAIN and e.path == PURPLEBUDDY_RELPATH:
+            pb = plistlib.loads(raw)
+            if pb.get('SetupDone') is True and pb.get('SetupFinishedAllSteps') is True:
+                purplebuddy_found = True
+
+    if not cloud_found:
+        raise LabError('Seed verification failed: CloudConfigurationDetails.plist missing from Manifest.mbdb.')
+
+    return {
+        'verified': True,
+        'entries': len(entries),
+        'files': len(file_entries),
+        'cloud_config_verified': cloud_found,
+        'purplebuddy_verified': purplebuddy_found,
+        'cert_verified': True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Profile & cloud-config inspection (distinguishing Case 1 vs Case 2)
+# ---------------------------------------------------------------------------
+
+def _cert_fingerprints(cfg: dict | None) -> list[str]:
+    if not isinstance(cfg, dict):
+        return []
+    fps = []
+    for raw in cfg.get('SupervisorHostCertificates') or []:
+        try:
+            fps.append(hashlib.sha256(bytes(raw)).hexdigest()[:16])
+        except Exception:
+            pass
+    return fps
+
+
+def inspect_installed_profiles(profile_list: dict | None) -> dict:
+    """Analyze MobileConfigService.get_profile_list() output for Case 2 blockers/warnings."""
+    meta = (profile_list or {}).get('ProfileMetadata') or {}
+    ordered = (profile_list or {}).get('OrderedIdentifiers') or list(meta.keys())
+    profiles = []
+    non_kg_profiles = []
+    mdm_profiles = []
+    locked_profiles = []
+    blocks_host_pairing = False
+    forces_encrypted_backup = False
+    tech_lockdown_detected = False
+
+    for ident in ordered:
+        m = meta.get(ident) or {}
+        display = str(m.get('PayloadDisplayName') or '')
+        org = str(m.get('PayloadOrganization') or '')
+        removal_disallowed = bool(m.get('PayloadRemovalDisallowed', False))
+        has_removal_passcode = bool(m.get('HasRemovalPasscode', False))
+        payloads = m.get('PayloadContent') or []
+        has_mdm = False
+        for item in payloads:
+            if not isinstance(item, dict):
+                continue
+            ptype = str(item.get('PayloadType') or '')
+            if ptype == 'com.apple.mdm':
+                has_mdm = True
+            if item.get('allowHostPairing') is False:
+                blocks_host_pairing = True
+            if item.get('forceEncryptedBackup') is True:
+                forces_encrypted_backup = True
+        hay = f'{ident} {display} {org}'.lower()
+        is_kg = 'kosherguard' in hay
+        is_tl = ('techlockdown' in hay) or ('tech lockdown' in hay)
+        if is_tl:
+            tech_lockdown_detected = True
+        entry = {
+            'identifier': ident,
+            'display_name': display,
+            'organization': org,
+            'removal_disallowed': removal_disallowed,
+            'has_removal_passcode': has_removal_passcode,
+            'has_mdm': has_mdm,
+            'is_kosherguard': is_kg,
+            'is_tech_lockdown': is_tl,
+        }
+        profiles.append(entry)
+        if not is_kg:
+            non_kg_profiles.append(entry)
+        if has_mdm:
+            mdm_profiles.append(entry)
+        if removal_disallowed or has_removal_passcode:
+            locked_profiles.append(entry)
+
+    return {
+        'count': len(profiles),
+        'profiles': profiles,
+        'non_kg_profiles': non_kg_profiles,
+        'mdm_profiles': mdm_profiles,
+        'locked_profiles': locked_profiles,
+        'blocks_host_pairing': blocks_host_pairing,
+        'forces_encrypted_backup': forces_encrypted_backup,
+        'tech_lockdown_detected': tech_lockdown_detected,
+    }
+
+
+def classify_case(
+    supervised: bool | None,
+    cloud_cfg: dict | None,
+    cert_matches_pc: bool | None,
+    profile_summary: dict | None = None,
+) -> dict:
+    """Explicitly classify the connected device into Case 1, Case 2, Already-KG, or Unknown."""
+    if supervised is None:
+        return {
+            'case': CASE_UNKNOWN,
+            'title': 'Unknown supervision status (BLOCKED)',
+            'existing_org': None,
+            'confirm_phrase': None,
+            'summary': 'Could not confirm whether this iPhone is supervised. LAB refuses to proceed.',
+        }
+    if supervised is False:
+        return {
+            'case': CASE_1_UNSUPERVISED,
+            'title': 'Case 1: Supervise UNSUPERVISED iPhone (no erase)',
+            'existing_org': None,
+            'confirm_phrase': PHRASE_CASE_1,
+            'summary': (
+                'Phone is currently UNSUPERVISED. Case 1 writes KosherGuard '
+                'CloudConfigurationDetails.plist (with this PC supervision cert) via '
+                'partial MobileBackup2 restore without erasing user data.'
+            ),
+        }
+    existing_org = (cloud_cfg or {}).get('OrganizationName') if isinstance(cloud_cfg, dict) else None
+    if existing_org == usb.ORG and cert_matches_pc is True:
+        return {
+            'case': CASE_ALREADY_KG,
+            'title': 'Already supervised by KosherGuard on THIS PC',
+            'existing_org': existing_org,
+            'confirm_phrase': PHRASE_CASE_2,
+            'summary': (
+                'This iPhone is already supervised by KosherGuard and already trusts '
+                'this PC supervision certificate. No replacement is needed.'
+            ),
+        }
+    org_label = existing_org or 'Unknown existing organization'
+    tl_hint = (
+        ' (Tech Lockdown detected)'
+        if (
+            (existing_org and 'tech' in str(existing_org).lower() and 'lockdown' in str(existing_org).lower())
+            or bool((profile_summary or {}).get('tech_lockdown_detected'))
+        )
+        else ''
+    )
+    return {
+        'case': CASE_2_REPLACE_EXISTING,
+        'title': f'Case 2: Replace EXISTING supervision ({org_label}{tl_hint}) with KosherGuard (no erase)',
+        'existing_org': existing_org,
+        'confirm_phrase': PHRASE_CASE_2,
+        'summary': (
+            f'Phone is ALREADY supervised by "{org_label}"{tl_hint}. Case 2 attempts to '
+            'overwrite CloudConfigurationDetails.plist (OrganizationName + SupervisorHostCertificates) '
+            'without erasing. Existing Tech Lockdown/third-party .mobileconfig or MDM profiles are '
+            'NOT automatically removed by this step.'
+        ),
+    }
+
+
+def evaluate_preflight(
+    info: dict,
+    pf: dict,
+    cloud_cfg: dict | None,
+    profile_list: dict | None,
+    find_my_enabled: bool | None,
+    battery_pct: int | None,
+    battery_charging: bool | None,
+    cert_matches_pc: bool | None,
+) -> dict:
+    """Pure preflight analyzer returning structured blockers, warnings, and Case 1 vs Case 2 plan."""
+    version_check = check_ios_version(info.get('ios'))
+    prof_summary = inspect_installed_profiles(profile_list)
+    case_info = classify_case(info.get('supervised'), cloud_cfg, cert_matches_pc, prof_summary)
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+
+    if case_info['case'] == CASE_UNKNOWN:
+        blockers.append('Supervision status could not be confirmed. Stop and inspect the phone first.')
+
+    if not version_check['ok']:
+        blockers.append(version_check['message'])
+    elif version_check['tier'] != 'target_ios16':
+        warnings.append(version_check['message'])
+
+    if find_my_enabled is True:
+        blockers.append(
+            'Find My iPhone is ON. Turn it OFF (Settings > [Your Name] > Find My > Find My iPhone) '
+            'before running no-erase supervision — iOS MobileBackup2 blocks restores while Find My is enabled.'
+        )
+    elif find_my_enabled is None:
+        warnings.append(
+            'Could not read Find My iPhone status over USB; you must manually confirm Find My iPhone is OFF.'
+        )
+
+    if pf.get('encrypted') is True:
+        extra = (
+            ' An installed profile appears to enforce encrypted backups (forceEncryptedBackup=True); '
+            'remove that profile first.'
+            if prof_summary['forces_encrypted_backup']
+            else ' Turn off "Encrypt local backup" in Apple Devices / iTunes before proceeding.'
+        )
+        blockers.append('Local backup encryption (WillEncrypt) is ON.' + extra)
+    elif prof_summary['forces_encrypted_backup']:
+        blockers.append(
+            'An installed restriction profile sets forceEncryptedBackup=True, which blocks unencrypted partial restores.'
+        )
+
+    if battery_pct is not None:
+        min_req = MIN_BATTERY_CHARGING if battery_charging else MIN_BATTERY_UNPLUGGED
+        if battery_pct < min_req:
+            blockers.append(
+                f'Battery is too low ({battery_pct}%, charging={bool(battery_charging)}). '
+                f'Need at least {MIN_BATTERY_UNPLUGGED}% (or {MIN_BATTERY_CHARGING}% while charging).'
+            )
+    else:
+        warnings.append('Could not read battery level; ensure the iPhone is above 50% and stays plugged in.')
+
+    if pf.get('space') == 'block':
+        blockers.append(pf.get('space_msg') or 'Not enough free PC disk space for a full verified safety backup.')
+    elif pf.get('space') == 'unknown':
+        warnings.append(pf.get('space_msg') or 'Could not verify exact iPhone used storage; ensure ample PC disk space.')
+
+    # Case 2 specific safety checks
+    if case_info['case'] == CASE_2_REPLACE_EXISTING:
+        cfg_source = (cloud_cfg or {}).get('ConfigurationSource') if isinstance(cloud_cfg, dict) else None
+        if cfg_source == 1:
+            blockers.append(
+                'Case 2 BLOCKED: Device reports ConfigurationSource=1 (Apple Business Manager / ADE / DEP). '
+                'Partial backup supervision replacement is not supported on ADE/DEP devices.'
+            )
+        if isinstance(cloud_cfg, dict) and cloud_cfg.get('AllowPairing') is False:
+            blockers.append(
+                'Case 2 BLOCKED: Existing supervision sets AllowPairing=False. Because MobileBackup2 '
+                'restore resets pairing, re-pairing this PC afterward could be blocked.'
+            )
+        if prof_summary['blocks_host_pairing']:
+            blockers.append(
+                'Case 2 BLOCKED: An installed restriction profile sets allowHostPairing=False, which '
+                'can block USB re-pairing after restore.'
+            )
+        if prof_summary['mdm_profiles']:
+            names = ', '.join(p['display_name'] or p['identifier'] for p in prof_summary['mdm_profiles'])
+            warnings.append(
+                f'Case 2 warning: Existing MDM profile detected ({names}). Replacing supervision '
+                'does NOT remove existing MDM profiles, and iOS only allows one MDM payload per device. '
+                'Remove the existing MDM profile from Tech Lockdown first if possible.'
+            )
+        if prof_summary['non_kg_profiles']:
+            names = ', '.join(p['display_name'] or p['identifier'] for p in prof_summary['non_kg_profiles'])
+            warnings.append(
+                f'Case 2 warning: {len(prof_summary["non_kg_profiles"])} non-KosherGuard profile(s) '
+                f'installed ({names}). Overwriting CloudConfigurationDetails.plist will NOT remove them.'
+            )
+        warnings.append(
+            'Case 2 is UNVERIFIED on physical iOS 16.7.16 hardware: iOS may refuse, ignore, or '
+            'partially apply overwriting an already-supervised CloudConfigurationDetails.plist.'
+        )
+    elif case_info['case'] == CASE_1_UNSUPERVISED:
+        warnings.append(
+            'Case 1 is UNVERIFIED on physical iOS 16.7.16 hardware until tested on a real iPhone 8. '
+            'A full verified local safety backup is mandatory before writing the partial seed.'
+        )
+
+    before_cloud = {
+        'IsSupervised': (cloud_cfg or {}).get('IsSupervised') if isinstance(cloud_cfg, dict) else None,
+        'OrganizationName': (cloud_cfg or {}).get('OrganizationName') if isinstance(cloud_cfg, dict) else None,
+        'ConfigurationSource': (cloud_cfg or {}).get('ConfigurationSource') if isinstance(cloud_cfg, dict) else None,
+        'AllowPairing': (cloud_cfg or {}).get('AllowPairing') if isinstance(cloud_cfg, dict) else None,
+        'IsMDMUnremovable': (cloud_cfg or {}).get('IsMDMUnremovable') if isinstance(cloud_cfg, dict) else None,
+        'cert_fingerprints': _cert_fingerprints(cloud_cfg),
+        'cert_matches_this_pc': cert_matches_pc,
+    }
+
+    return {
+        'can_proceed': len(blockers) == 0,
+        'case': case_info['case'],
+        'case_info': case_info,
+        'ios': version_check,
+        'find_my_enabled': find_my_enabled,
+        'encrypted': bool(pf.get('encrypted', False)),
+        'battery_pct': battery_pct,
+        'battery_charging': battery_charging,
+        'space': pf.get('space'),
+        'space_msg': pf.get('space_msg', ''),
+        'existing_backups': pf.get('backups', []),
+        'before_cloud': before_cloud,
+        'profiles': prof_summary,
+        'blockers': blockers,
+        'warnings': warnings,
+    }
+
+
+async def run_lab_preflight(dev, info: dict) -> dict:
+    """Read-only USB preflight for the Experimental No-Erase LAB (zero device writes)."""
+    from pymobiledevice3.services.mobile_config import MobileConfigService
+
+    pf = info.get('pf') or await dev.preflight()
+    find_my: bool | None = None
+    try:
+        v = await dev.client.get_value(domain='com.apple.fmip', key='IsAssociated')
+        if isinstance(v, bool):
+            find_my = v
+    except Exception as exc:
+        usb.log('lab preflight: fmip IsAssociated not readable: ' + usb.describe_error(exc))
+
+    battery_pct: int | None = None
+    battery_charging: bool | None = None
+    try:
+        batt = await dev.client.get_value(domain='com.apple.mobile.battery')
+        if isinstance(batt, dict):
+            cap = batt.get('BatteryCurrentCapacity')
+            if isinstance(cap, (int, float)):
+                battery_pct = int(cap)
+            if 'ExternalConnected' in batt or 'BatteryIsCharging' in batt:
+                battery_charging = bool(batt.get('BatteryIsCharging') or batt.get('ExternalConnected'))
+    except Exception as exc:
+        usb.log('lab preflight: battery not readable: ' + usb.describe_error(exc))
+
+    cloud_cfg = None
+    profile_list = None
+    try:
+        async with MobileConfigService(dev.client) as mc:
+            try:
+                cloud_cfg = await mc.get_cloud_configuration()
+            except Exception as exc:
+                usb.log('lab preflight: get_cloud_configuration failed: ' + usb.describe_error(exc))
+            try:
+                profile_list = await mc.get_profile_list()
+            except Exception as exc:
+                usb.log('lab preflight: get_profile_list failed: ' + usb.describe_error(exc))
+    except Exception as exc:
+        usb.log('lab preflight: MobileConfigService unavailable: ' + usb.describe_error(exc))
+
+    cert_matches: bool | None = None
+    id_path = usb.identity_path()
+    if isinstance(cloud_cfg, dict) and id_path.exists():
+        cert_matches = usb._cert_matches(cloud_cfg, id_path)
+
+    return evaluate_preflight(
+        info=info,
+        pf=pf,
+        cloud_cfg=cloud_cfg,
+        profile_list=profile_list,
+        find_my_enabled=find_my,
+        battery_pct=battery_pct,
+        battery_charging=battery_charging,
+        cert_matches_pc=cert_matches,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Safe MobileBackup2 partial restore + restart + post-restore verification
+# ---------------------------------------------------------------------------
+
+def partial_restore_options(udid: str) -> dict:
+    """Explicit MobileBackup2 options for non-destructive iOS 16 partial supervision restore."""
+    return {
+        'system': True,      # RestoreSystemFiles = True (writes SysSharedContainerDomain)
+        'reboot': False,     # RestoreShouldReboot = False (clean DL completion, then explicit restart)
+        'copy': False,       # RestoreDontCopyBackup = True
+        'settings': True,    # RestorePreserveSettings = True (preserve device settings)
+        'remove': False,     # RemoveItemsNotRestored = False (NEVER remove existing user data/apps)
+        'password': '',      # Unencrypted synthetic seed
+        'source': str(udid),
+        'skip_apps': True,   # Never queue App Store app reinstalls
+    }
+
+
+async def apply_partial_seed(dev, seed_root: str | Path, udid: str, progress: Callable) -> dict:
+    """Send ONLY the verified synthetic supervision seed over MobileBackup2, then restart."""
+    from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
+    from pymobiledevice3.services.diagnostics import DiagnosticsService
+    from pymobiledevice3.usbmux import wait_for_device_detach
+
+    opts = partial_restore_options(udid)
+    usb.log(f'lab: applying partial supervision seed udid={udid} opts={opts}')
+    progress('Applying partial supervision seed (no erase, keeping apps & data)...', 0)
+
+    async with Mobilebackup2Service(dev.client) as mb:
+        sig = inspect.signature(mb.restore)
+        call_kwargs = dict(opts)
+        call_kwargs['backup_directory'] = str(seed_root)
+        call_kwargs['progress_callback'] = usb._pct_reporter(progress, 'Applying partial supervision seed...')
+        if 'skip_apps' not in sig.parameters:
+            call_kwargs.pop('skip_apps', None)
+        await mb.restore(**call_kwargs)
+
+    progress('Partial seed accepted. Restarting the iPhone cleanly...')
+    restarted = False
+    try:
+        async with DiagnosticsService(dev.client) as diag:
+            await diag.restart()
+        restarted = True
+    except Exception as exc:
+        usb.log('lab: DiagnosticsService.restart failed (manual reboot may be needed): ' + usb.describe_error(exc))
+
+    await dev.close()
+    if restarted:
+        progress(
+            'iPhone is restarting. On iPhone 8: press Home to upgrade if prompted, enter passcode, '
+            'and tap "Trust This Computer?" once.'
+        )
+        try:
+            await wait_for_device_detach(dev.serial, timeout=90)
+        except Exception:
+            pass
+        await asyncio.sleep(usb.RESTORE_SETTLE)
+    else:
+        progress(
+            'Partial seed sent, but automatic restart did not run. Please restart the iPhone manually, '
+            'unlock it, and tap "Trust This Computer?" once.'
+        )
+
+    await dev.reconnect_verified(progress, timeout=LAB_RECONNECT_TIMEOUT)
+    return {'restored': True, 'restarted': restarted, 'options': opts}
+
+
+async def verify_post_restore(
+    dev,
+    key_path: str | Path,
+    case: str,
+    before_cloud: dict | None,
+    expected_org: str = usb.ORG,
+) -> dict:
+    """Strictly verify supervision outcome after partial restore & restart.
+
+    For Case 2 (replacing existing supervision), requires ALL FOUR proofs:
+      1. IsSupervised == True
+      2. OrganizationName == 'KosherGuard' (replaced previous org)
+      3. This PC's KosherGuard cert is present AND previous cert fingerprints are gone
+      4. Live MobileConfigService.escalate(kosherguard_key) succeeds
+    """
+    from pymobiledevice3.services.mobile_config import MobileConfigService
+
+    lockdown_supervised = await dev._is_supervised()
+    after_cfg = None
+    after_profiles = None
+    escalate_ok = False
+    escalate_error = ''
+
+    async with MobileConfigService(dev.client) as mc:
+        try:
+            after_cfg = await mc.get_cloud_configuration()
+        except Exception as exc:
+            usb.log('lab verify: get_cloud_configuration failed: ' + usb.describe_error(exc))
+        try:
+            after_profiles = await mc.get_profile_list()
+        except Exception as exc:
+            usb.log('lab verify: get_profile_list failed: ' + usb.describe_error(exc))
+        try:
+            await mc.escalate(key_path)
+            escalate_ok = True
+        except Exception as exc:
+            escalate_error = usb._redact(usb.describe_error(exc))
+            usb.log('lab verify: escalate failed: ' + escalate_error)
+
+    after_is_sup = isinstance(after_cfg, dict) and after_cfg.get('IsSupervised') is True
+    after_org = after_cfg.get('OrganizationName') if isinstance(after_cfg, dict) else None
+    cert_matches = usb._cert_matches(after_cfg, key_path) if isinstance(after_cfg, dict) else False
+    after_fps = _cert_fingerprints(after_cfg)
+    before_fps = list((before_cloud or {}).get('cert_fingerprints') or [])
+    before_org = (before_cloud or {}).get('OrganizationName')
+    prof_summary = inspect_installed_profiles(after_profiles)
+
+    org_is_kg = after_org == expected_org
+    # Specifically check whether any BEFORE fingerprint that wasn't already ours is still lingering
+    lingering_old_certs = [fp for fp in before_fps if fp in after_fps] if not (before_cloud or {}).get('cert_matches_this_pc') else []
+    old_certs_removed = len(lingering_old_certs) == 0
+
+    checks = {
+        'lockdown_supervised': bool(lockdown_supervised),
+        'cloud_is_supervised': bool(after_is_sup),
+        'organization_is_kosherguard': bool(org_is_kg),
+        'cert_matches_this_pc': bool(cert_matches),
+        'escalate_accepted': bool(escalate_ok),
+        'escalate_error': escalate_error,
+    }
+    if case == CASE_2_REPLACE_EXISTING:
+        checks['previous_org'] = before_org
+        checks['previous_org_replaced'] = bool(org_is_kg and (before_org != expected_org or not (before_cloud or {}).get('cert_matches_this_pc')))
+        checks['previous_certs_removed'] = bool(old_certs_removed)
+        checks['lingering_old_certs'] = lingering_old_certs
+
+    if case == CASE_2_REPLACE_EXISTING:
+        all_ok = (
+            after_is_sup
+            and org_is_kg
+            and bool(cert_matches)
+            and escalate_ok
+            and old_certs_removed
+        )
+        if all_ok:
+            verdict = 'verified_replaced'
+        elif after_is_sup and (org_is_kg or bool(cert_matches)):
+            verdict = 'partial_or_unconfirmed'
+        else:
+            verdict = 'not_applied'
+    else:
+        all_ok = after_is_sup and org_is_kg and bool(cert_matches) and escalate_ok
+        if all_ok:
+            verdict = 'verified_supervised'
+        elif after_is_sup or bool(lockdown_supervised):
+            verdict = 'partial_or_unconfirmed'
+        else:
+            verdict = 'not_applied'
+
+    return {
+        'verdict': verdict,
+        'verified': all_ok,
+        'checks': checks,
+        'after_cloud': {
+            'IsSupervised': after_cfg.get('IsSupervised') if isinstance(after_cfg, dict) else None,
+            'OrganizationName': after_org,
+            'ConfigurationSource': after_cfg.get('ConfigurationSource') if isinstance(after_cfg, dict) else None,
+            'AllowPairing': after_cfg.get('AllowPairing') if isinstance(after_cfg, dict) else None,
+            'cert_fingerprints': after_fps,
+            'cert_matches_this_pc': bool(cert_matches),
+        },
+        'remaining_profiles': prof_summary,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Recovery procedures & safety-backup verification
+# ---------------------------------------------------------------------------
+
+def build_recovery_guide(state: dict | None = None, error_text: str = '') -> list[str]:
+    """Return concrete, phase-aware recovery steps for the user."""
+    st = state or {}
+    phase = st.get('phase') or 'idle'
+    case = st.get('case') or ''
+    bdir = st.get('safety_backup_dir') or '(not created yet)'
+    steps = [
+        f'Safety backup location: {bdir}',
+        'NEVER tap "Erase and Start Over" on the iPhone if a setup or partial-restore screen appears.',
+    ]
+    if phase in ('idle', 'preflight_ok', 'backing_up', 'backup_verified', 'seed_ready'):
+        steps.append('No changes were sent to the iPhone before stopping. Your phone data is untouched.')
+    if '208' in error_text or 'find my' in error_text.lower():
+        steps.append('Error 208 / Find My: Turn OFF Find My iPhone in Settings > [Your Name] > Find My, then retry.')
+    if '207' in error_text or 'encrypt' in error_text.lower():
+        steps.append('Encrypted backup: Turn OFF "Encrypt local backup" in Apple Devices / iTunes (or remove the profile enforcing it).')
+    if phase in ('restoring_seed', 'restarting', 'waiting_reconnect', 'verifying', 'failed'):
+        steps.extend([
+            'If iPhone 8 shows "Press Home to Upgrade": press Home, enter passcode, and wait for Home screen.',
+            'If iPhone shows "Restore Completed" or Setup screens: tap Continue (do NOT restore from iCloud and do NOT erase).',
+            'If PC cannot reconnect: unplug/replug USB, unlock the iPhone, and tap "Trust This Computer?" once.',
+            'If anything on the phone looks wrong, use "Recovery: Restore Full Safety Backup" in this LAB screen with your verified backup above.',
+        ])
+    if case == CASE_2_REPLACE_EXISTING:
+        steps.append(
+            'Case 2 note: If iOS ignored the supervision overwrite or Tech Lockdown profiles remain locked, '
+            'disconnect/remove profiles in Tech Lockdown first, or use Build 24 normal setup if you decide to erase.'
+        )
+    steps.append('When completely done (whether LAB succeeded or stopped), turn Find My iPhone back ON in Settings.')
+    return steps
+
+
+def verify_saved_safety_backup(backup_dir: str | Path, udid: str | None = None, password: str = '') -> dict:
+    """Re-verify an existing local safety backup (every file & Manifest.db)."""
+    return usb.verify_backup(Path(backup_dir), udid=udid, password=password)
+
+
+async def restore_safety_backup_recovery(
+    dev,
+    info: dict,
+    backup_dir: str | Path,
+    confirm_phrase: str,
+    progress: Callable,
+    password: str = '',
+) -> dict:
+    """Guarded recovery procedure: re-verify safety backup, then restore it to the same iPhone."""
+    if (confirm_phrase or '').strip() != PHRASE_RESTORE_SAFETY:
+        raise LabError(f'Type {PHRASE_RESTORE_SAFETY!r} exactly to start safety backup recovery. Nothing changed.')
+    fresh = await dev.find()
+    if fresh.get('serial') != info.get('serial'):
+        raise LabError('Connected iPhone changed. Safety backup recovery cancelled.')
+    progress('Verifying saved safety backup before recovery restore...')
+    verified = await asyncio.to_thread(usb.verify_backup, Path(backup_dir), info.get('serial'), password)
+    stats = await dev.restore_from_pc(backup_dir, progress, password=password)
+    return {
+        'lab_recovery': True,
+        'backup_dir': str(backup_dir),
+        'verified': verified,
+        'restore_stats': stats,
+        'notes': [
+            f'Safety backup verified ({verified["files"]} files, {usb.human(verified["size"])}) and restored.',
+            'Turn Find My iPhone back ON once the phone finishes restarting.',
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Main Experimental LAB runner (Dry-Run + Live Case 1 / Case 2)
+# ---------------------------------------------------------------------------
+
+async def run_no_erase_lab(
+    dev,
+    info: dict,
+    opts: dict,
+    progress: Callable,
+    step_cb: Callable | None = None,
+    preflight_override: dict | None = None,
+    apply_seed_fn: Callable | None = None,
+    verify_post_fn: Callable | None = None,
+) -> dict:
+    """Run the Experimental No-Erase Supervision LAB (Case 1 or Case 2).
+
+    opts:
+      - dry_run (bool): If True, runs preflight + builds & verifies synthetic seed on disk
+                        with ZERO writes to the iPhone and ZERO backup/restore calls.
+      - consent_checked (bool): Required when dry_run=False.
+      - find_my_manual_confirmed (bool): Required if Find My could not be read over USB.
+      - confirm_phrase (str): Must equal 'LAB CASE 1' (Case 1) or 'LAB CASE 2' (Case 2).
+      - include_purplebuddy (bool, default True): Include com.apple.purplebuddy.plist.
+      - reuse_backup_dir (str | None): Optional verified safety backup dir to re-verify & reuse.
+      - backup_password (str): Optional password only if reusing/verifying an encrypted backup.
+      - allow_already_kg (bool): If True, permits re-running on already-KosherGuard phone.
+    """
+    dry_run = bool(opts.get('dry_run', False))
+    include_pb = bool(opts.get('include_purplebuddy', True))
+    udid = info.get('serial') or (info.get('pf') or {}).get('udid') or ''
+    if not udid:
+        raise LabError('Missing device UDID/serial. Reconnect the iPhone and check again.')
+
+    progress('Running Experimental LAB preflight checks (read-only)...')
+    if step_cb:
+        step_cb(0)
+    pf_report = preflight_override if preflight_override is not None else await run_lab_preflight(dev, info)
+    case = pf_report['case']
+    case_info = pf_report['case_info']
+
+    if dry_run:
+        progress('Dry-run: building and self-verifying partial supervision seed on this PC (phone untouched)...')
+        key_path = usb.get_identity()
+        with tempfile.TemporaryDirectory(prefix='kg-lab-dryrun-') as td:
+            seed_meta = build_supervision_seed(
+                td, udid, key_path,
+                organization=usb.ORG,
+                include_purplebuddy=include_pb,
+            )
+            seed_check = verify_seed_backup(td, udid, key_path, expected_org=usb.ORG)
+        return {
+            'no_erase_lab': True,
+            'dry_run': True,
+            'case': case,
+            'case_title': case_info['title'],
+            'can_proceed': pf_report['can_proceed'],
+            'preflight': pf_report,
+            'seed_meta': seed_meta,
+            'seed_check': seed_check,
+            'restore_options': partial_restore_options(udid),
+            'hardware_verified': False,
+            'notes': [
+                f'DRY RUN ONLY — zero changes were made to any iPhone.',
+                f'Detected case: {case_info["title"]}',
+                f'iOS check: {pf_report["ios"]["message"]}',
+                f'Preflight ready: {"YES" if pf_report["can_proceed"] else "NO (blockers found)"}',
+                f'Synthetic seed self-verified: {seed_check["files"]} file(s), CloudConfigurationDetails OK, PC cert matched, purplebuddy={seed_check["purplebuddy_verified"]}.',
+                'Physical iPhone 8 (iOS 16.7.16) hardware test is still REQUIRED before claiming live success.',
+            ],
+            'recovery_guide': build_recovery_guide({'phase': 'idle', 'case': case}),
+        }
+
+    # --- LIVE MODE GATES ---
+    if case == CASE_ALREADY_KG and not opts.get('allow_already_kg'):
+        raise LabError('This iPhone is already supervised by KosherGuard on this PC. Nothing was changed.')
+
+    if not pf_report['can_proceed']:
+        raise LabError('Preflight blocked Experimental LAB:\n- ' + '\n- '.join(pf_report['blockers']))
+
+    if pf_report['find_my_enabled'] is None and not opts.get('find_my_manual_confirmed'):
+        raise LabError('Find My iPhone could not be read automatically. Tick the confirmation box that Find My is OFF.')
+
+    expected_phrase = case_info['confirm_phrase']
+    if not opts.get('consent_checked') or (opts.get('confirm_phrase') or '').strip() != expected_phrase:
+        raise LabError(
+            f'Tick the Experimental LAB consent box and type {expected_phrase!r} exactly. Nothing was changed.'
+        )
+
+    # Confirm same physical phone right before backup
+    fresh = await dev.find()
+    if fresh.get('serial') != udid:
+        raise LabError('The connected iPhone changed before backup started. Nothing was changed.')
+
+    state: dict[str, Any] = {
+        'lab_version': LAB_VERSION,
+        'udid': udid,
+        'ios': info.get('ios'),
+        'model': info.get('model'),
+        'case': case,
+        'phase': 'preflight_ok',
+        'before_cloud': pf_report['before_cloud'],
+        'before_profiles': pf_report['profiles']['non_kg_profiles'],
+        'safety_backup_dir': None,
+        'error': '',
+    }
+    save_lab_state(state)
+
+    # Step 1: Mandatory verified full safety backup
+    if step_cb:
+        step_cb(1)
+    reuse_dir = opts.get('reuse_backup_dir')
+    backup_pw = opts.get('backup_password', '')
+    if reuse_dir:
+        progress('Re-verifying selected local safety backup (every file)...')
+        backup_info = await asyncio.to_thread(usb.verify_backup, Path(reuse_dir), udid, backup_pw)
+        safety_backup_dir = str(reuse_dir)
+    else:
+        state['phase'] = 'backing_up'
+        save_lab_state(state)
+        backup_info = await dev.backup_to_pc(progress, password=backup_pw)
+        safety_backup_dir = str(backup_info.get('folder') or backup_info.get('backup_dir') or backup_info.get('dir') or '')
+        if not safety_backup_dir:
+            raise LabError('Safety backup did not return a backup directory path. Stopping before any write.')
+
+    state['safety_backup_dir'] = safety_backup_dir
+    state['phase'] = 'backup_verified'
+    save_lab_state(state)
+
+    # Step 2: Load KosherGuard PC supervision identity & build verified partial seed
+    if step_cb:
+        step_cb(2)
+    key_path = usb.get_identity()
+    state['key_path'] = str(key_path)
+    dev_kb = extract_backup_keybag(safety_backup_dir, udid)
+
+    seed_parent = Path(tempfile.mkdtemp(prefix='kg-lab-seed-'))
+    try:
+        progress('Building and self-verifying partial supervision seed...')
+        seed_meta = build_supervision_seed(
+            seed_parent, udid, key_path,
+            organization=usb.ORG,
+            include_purplebuddy=include_pb,
+            device_keybag=dev_kb,
+        )
+        seed_check = verify_seed_backup(seed_parent, udid, key_path, expected_org=usb.ORG)
+        state['phase'] = 'seed_ready'
+        state['seed_keybag_source'] = seed_meta['keybag_source']
+        save_lab_state(state)
+
+        # Re-confirm same phone immediately before partial restore
+        fresh2 = await dev.find()
+        if fresh2.get('serial') != udid:
+            raise LabError('The connected iPhone changed after backup. Partial restore cancelled; nothing was changed.')
+
+        # Step 3: Apply partial seed (NO ERASE) & restart
+        if step_cb:
+            step_cb(3)
+        state['phase'] = 'restoring_seed'
+        save_lab_state(state)
+        apply_fn = apply_seed_fn or apply_partial_seed
+        restore_res = await apply_fn(dev, seed_parent, udid, progress)
+
+        # Step 4: Post-restore strict verification
+        if step_cb:
+            step_cb(4)
+        state['phase'] = 'verifying'
+        save_lab_state(state)
+        verify_fn = verify_post_fn or verify_post_restore
+        post = await verify_fn(dev, key_path, case, pf_report['before_cloud'], usb.ORG)
+
+        state['phase'] = 'completed' if post['verified'] else 'unconfirmed'
+        state['verdict'] = post['verdict']
+        state['after_cloud'] = post['after_cloud']
+        save_lab_state(state)
+
+        notes = [
+            f'Case executed: {case_info["title"]}',
+            f'Verdict: {post["verdict"]} (verified={post["verified"]})',
+            f'Safety backup verified & retained: {safety_backup_dir}',
+            f'Before: IsSupervised={pf_report["before_cloud"]["IsSupervised"]!r}, Org={pf_report["before_cloud"]["OrganizationName"]!r}',
+            f'After:  IsSupervised={post["after_cloud"]["IsSupervised"]!r}, Org={post["after_cloud"]["OrganizationName"]!r}, PC cert match={post["checks"]["cert_matches_this_pc"]}, Escalate={post["checks"]["escalate_accepted"]}',
+        ]
+        if case == CASE_2_REPLACE_EXISTING:
+            notes.append(
+                f'Case 2 checks: previous_org_replaced={post["checks"].get("previous_org_replaced")}, '
+                f'previous_certs_removed={post["checks"].get("previous_certs_removed")}'
+            )
+            rem = post['remaining_profiles']['non_kg_profiles']
+            if rem:
+                notes.append(
+                    'Remaining non-KosherGuard profiles (NOT removed by supervision overwrite): '
+                    + ', '.join(p['display_name'] or p['identifier'] for p in rem)
+                )
+            else:
+                notes.append('Remaining non-KosherGuard profiles: none.')
+        if post['checks'].get('escalate_error'):
+            notes.append('Escalate error: ' + post['checks']['escalate_error'])
+        notes.append('Reminder: Turn Find My iPhone back ON in Settings once done.')
+
+        return {
+            'no_erase_lab': True,
+            'dry_run': False,
+            'case': case,
+            'case_title': case_info['title'],
+            'verdict': post['verdict'],
+            'verified': post['verified'],
+            'safety_backup_dir': safety_backup_dir,
+            'backup_info': backup_info,
+            'seed_meta': seed_meta,
+            'seed_check': seed_check,
+            'restore_result': restore_res,
+            'preflight': pf_report,
+            'post_verify': post,
+            'key_path': str(key_path),
+            'notes': notes,
+            'recovery_guide': build_recovery_guide(state),
+        }
+    except Exception as exc:
+        state['phase'] = 'failed'
+        state['error'] = usb._redact(usb.describe_error(exc))
+        save_lab_state(state)
+        usb.log('lab: run_no_erase_lab failed: ' + state['error'], exc)
+        raise
+    finally:
+        shutil.rmtree(seed_parent, ignore_errors=True)
+
+
+def self_test() -> dict:
+    """Offline self-test (no USB, no network) verifying MBDB, KeyBag, and seed verification."""
+    from pymobiledevice3.ca import create_keybag_file
+
+    with tempfile.TemporaryDirectory(prefix='kg-lab-selftest-') as td:
+        tpath = Path(td)
+        key_file = tpath / 'test-supervision.pem'
+        create_keybag_file(key_file, usb.ORG)
+        kb = build_minimal_keybag()
+        if not validate_keybag_tlv(kb):
+            raise LabError('Self-test failed: minimal KeyBag TLV invalid')
+        seed_root = tpath / 'seed'
+        build_supervision_seed(seed_root, '00008020-TESTUDID0001', key_file, device_keybag=kb)
+        v = verify_seed_backup(seed_root, '00008020-TESTUDID0001', key_file)
+        ios16 = check_ios_version('16.7.16')
+        ios27 = check_ios_version('27.0')
+        if not (v['verified'] and ios16['ok'] and not ios27['ok']):
+            raise LabError('Self-test failed: version gate or seed check mismatch')
+        return {
+            'passed': True,
+            'seed_verified': True,
+            'ios16_supported': True,
+            'ios27_blocked': True,
+        }
