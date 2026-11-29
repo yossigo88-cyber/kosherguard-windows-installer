@@ -1,8 +1,8 @@
 name: Windows test build
 on:
   push:
-    branches: ['work/nonremovable-mdm-build25']
-    paths: ['build25-installer-source.zip', '.github/workflows/windows-build.yml']
+    branches: ['work/readonly-check-build26']
+    paths: ['build26-installer-source.zip', '.github/workflows/windows-build.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Extract source
-        run: Expand-Archive -Path 'build25-installer-source.zip' -DestinationPath source
+        run: Expand-Archive -Path 'build26-installer-source.zip' -DestinationPath source
       - name: Install free build dependencies
         run: python -m pip install -r source/requirements.txt pyinstaller==6.17.0
       - name: Run mocked safety tests
@@ -42,5 +42,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "test-build-25"
-          gh release create $tag source/dist/KosherGuard-Setup.exe source/dist/self-test.json source/dist/README.md source/dist/SHA256.txt --title 'KosherGuard Build 25: non-removable MDM only (test)' --target work/nonremovable-mdm-build25 --notes 'Build 25. Unsigned. Checks eligibility for non-removable MDM, installs only if eligible, never erases, no removable fallback. Mocked unit tests and a packaged self-test passed. No real iPhone result yet. Not proof of a lock.' --prerelease
+          $tag = "test-build-26"
+          gh release create $tag source/dist/KosherGuard-Setup.exe source/dist/self-test.json source/dist/README.md source/dist/SHA256.txt --title 'KosherGuard Build 26: read-only phone check (test)' --target work/readonly-check-build26 --notes 'Build 26. Unsigned. Read-only: lists the profiles on the phone by name and reports Apple IsMDMUnremovable. Installs nothing, removes nothing, never erases. Mocked unit tests and a packaged self-test passed. No real iPhone result yet.' --prerelease
