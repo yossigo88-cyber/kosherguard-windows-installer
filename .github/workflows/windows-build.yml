@@ -1,7 +1,8 @@
 name: Windows test build
 on:
   push:
-    paths: ['*.zip', '.github/workflows/windows-build.yml']
+    branches: ['work/nonremovable-mdm-build25']
+    paths: ['build25-installer-source.zip', '.github/workflows/windows-build.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -15,7 +16,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Extract source
-        run: Get-ChildItem '*installer-source.zip' | Select-Object -First 1 | Expand-Archive -DestinationPath source
+        run: Expand-Archive -Path 'build25-installer-source.zip' -DestinationPath source
       - name: Install free build dependencies
         run: python -m pip install -r source/requirements.txt pyinstaller==6.17.0
       - name: Run mocked safety tests
@@ -41,5 +42,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "test-build-${{ github.run_number }}"
-          gh release create $tag source/dist/KosherGuard-Setup.exe source/dist/self-test.json source/dist/README.md source/dist/SHA256.txt --title 'KosherGuard Windows spare-phone test build' --notes 'Unsigned Windows executable. Native packaged import/Tkinter self-test and mocked safety tests passed. No real iPhone tested. No filter-active or erase-proof claim. Read README before using a spare phone.' --prerelease
+          $tag = "test-build-25"
+          gh release create $tag source/dist/KosherGuard-Setup.exe source/dist/self-test.json source/dist/README.md source/dist/SHA256.txt --title 'KosherGuard Build 25: non-removable MDM only (test)' --target work/nonremovable-mdm-build25 --notes 'Build 25. Unsigned. Checks eligibility for non-removable MDM, installs only if eligible, never erases, no removable fallback. Mocked unit tests and a packaged self-test passed. No real iPhone result yet. Not proof of a lock.' --prerelease
