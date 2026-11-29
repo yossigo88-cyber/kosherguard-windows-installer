@@ -1,17 +1,217 @@
-name: Export installer source for review
+name: Export installer source for Build 25 patch
 on:
   push:
     paths: ['.github/workflows/source-export.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
-  export:
+  patch:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/upload-artifact@v4
-        with:
-          name: installer-source
-          path: '*installer-source.zip'
-          if-no-files-found: error
+      - name: Patch Build 24 source with non-removable-only enrollment
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP='1-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-installer-source.zip'
+          test -f "$ZIP"
+          mkdir source
+          unzip -q "$ZIP" -d source
+          python - &lt;&lt;'PY'
+          from pathlib import Path
+          import sys
+          root = Path("source")
+          def replace(path, old, new, count=1):
+              p = root / path
+              s = p.read_text()
+              if old not in s:
+                  raise SystemExit(f"Expected source text not found in {path}: {old[:100]!r}")
+              p.write_text(s.replace(old, new, count))
+          replace("setup_engine.py",
+"""        # iOS may treat an applied cloud configuration as immutable. Never rewrite
+        # it during enrollment. PayloadRemovalDisallowed is validated when fetched;
+        # actual non-removability still requires the server ProfileList verification.
+        if cfg.get('IsMDMUnremovable') is not True:
+            progress('Existing supervision does not declare a cloud management lock. Installing the locked enrollment profile; final non-removability must be verified by the server. No lock claim yet.')
+        progress('Installing the enrollment using this PC\\'s supervision identity.')
+""",
+"""        # Never install an MDM profile when Apple's cloud configuration does not
+        # declare it non-removable. A plist flag cannot override Apple's enrollment policy.
+        if cfg.get('IsMDMUnremovable') is not True:
+            raise usb.SetupError('Apple has not marked this phone for non-removable MDM enrollment. No MDM profile was installed. Use Apple Automated Device Enrollment (Apple Business Manager or Apple School Manager) for a supported non-removable enrollment; do not use a removable fallback.')
+        profile = plistlib.loads(data)
+        if profile.get('PayloadRemovalDisallowed') is not True:
+            raise usb.SetupError('The downloaded KosherGuard MDM profile is not marked non-removable. No profile was installed.')
+        progress('Installing the locked enrollment using this PC\\'s supervision identity. No removable fallback is allowed.')
+""")
+          replace("setup_engine.py",
+"""    profile = mock or await asyncio.to_thread(bundled_profile, True)
+    step(0); grant = await (service or Service()).approve(info, name, phone, progress)
+""",
+"""    profile = mock or await asyncio.to_thread(bundled_profile)
+    # Check Apple's device-side enrollment lock before asking the dashboard to
+    # approve anything. Manual supervision alone does not guarantee ADE rights.
+    from pymobiledevice3.services.mobile_config import MobileConfigService
+    async with MobileConfigService(dev.client) as mc:
+        cfg = await mc.get_cloud_configuration()
+    if not isinstance(cfg, dict) or cfg.get('IsSupervised') is not True:
+        raise usb.SetupError('The iPhone did not confirm supervision. No enrollment was attempted.')
+    if cfg.get('IsMDMUnremovable') is not True:
+        raise usb.SetupError('Apple has not marked this phone for non-removable MDM enrollment. No MDM profile was installed. A manually supervised phone may need Apple Automated Device Enrollment through Apple Business Manager or Apple School Manager.')
+    if plistlib.loads(profile).get('PayloadRemovalDisallowed') is not True:
+        raise usb.SetupError('The KosherGuard MDM profile is not marked non-removable. No profile was installed.')
+    step(0); grant = await (service or Service()).approve(info, name, phone, progress)
+""")
+          replace("setup_engine.py",
+"""            progress('Installing the KosherGuard MDM profile (removable, because iOS refuses a locked MDM profile). The iPhone must be online (Wi-Fi) to fetch its identity from our server.')
+""",
+"""            progress('Installing the locked KosherGuard MDM profile. No removable fallback will be attempted. The iPhone must be online (Wi-Fi) to fetch its identity from our server.')
+""")
+          replace("setup_engine.py",
+"""            notes.append('MDM profile installed (removable).')
+        cfg = await mc.get_cloud_configuration()
+        notes.append('Phone cloud setting IsMDMUnremovable = ' + str((cfg or {}).get('IsMDMUnremovable')))
+    persist({'udid': info['serial'], 'experiment': 'fresh', 'phase': 'mdm_installed', 'clean_start': True})
+    step(6)
+    try:
+        await (service or Service()).verify(grant, progress)
+        notes.append('Server: phone checked in and enrollment confirmed.')
+    except Exception as err:
+        notes.append('Server check-in not confirmed: ' + usb._redact(usb.describe_error(err)))
+    if options.get('extras', True):
+        progress('Testing a separate non-removable restrictions profile (blocks erase from Settings and profile installs from Settings).')
+        try:
+            async with MobileConfigService(dev.client) as mc:
+                before = await mc.get_profile_list()
+                if LOCK_IDENT not in before.get('ProfileMetadata', {}):
+                    await mc.install_profile_silent(key, lock_test_profile())
+                after = await mc.get_profile_list()
+            notes.append('Restrictions profile ' + ('installed' if LOCK_IDENT in after.get('ProfileMetadata', {}) else 'NOT visible after install'))
+        except Exception as err:
+            notes.append('Restrictions profile rejected: ' + usb._redact(usb.describe_error(err)))
+""",
+"""            notes.append('Locked MDM profile installed; awaiting server confirmation.')
+        cfg = await mc.get_cloud_configuration()
+        notes.append('Phone cloud setting IsMDMUnremovable = ' + str((cfg or {}).get('IsMDMUnremovable')))
+    persist({'udid': info['serial'], 'experiment': 'fresh', 'phase': 'mdm_installed', 'clean_start': True})
+    step(6)
+    await (service or Service()).verify(grant, progress)
+    notes.append('Server: phone checked in and non-removable enrollment confirmed.')
+""")
+          replace("setup_engine.py",
+"""    return {'experiment': True, 'resume12': True, 'supervised': True, 'enrolled': IDENT in final.get('ProfileMetadata', {}), 'notes': notes, 'profiles': prof}
+""",
+"""    if IDENT not in final.get('ProfileMetadata', {}):
+        raise Pending('The locked MDM profile is not visible on the phone yet. Do not install a removable profile or erase again.')
+    return {'experiment': True, 'resume12': True, 'supervised': True, 'enrolled': True, 'removal_locked': True, 'notes': notes, 'profiles': prof}
+""")
+          replace("setup_engine.py",
+"""    step(6); verify = 'not checked'
+    try:
+        await (service or Service()).verify(grant, progress)
+        verify = 'server confirmed the phone checked in and the profile is non-removable'
+    except Exception as err:
+        verify = 'server check not confirmed yet: ' + usb._redact(usb.describe_error(err))
+    record['phase']='done'; persist(record)
+    return {'experiment': True, 'fresh': True, 'supervised': True, 'enrolled': True, 'removal_locked': None, 'filter_active': None, 'verify': verify, 'device_id': grant.get('device_id')}
+""",
+"""    step(6)
+    await (service or Service()).verify(grant, progress)
+    record['phase']='done'; persist(record)
+    return {'experiment': True, 'fresh': True, 'supervised': True, 'enrolled': True, 'removal_locked': True, 'filter_active': None, 'verify': 'server confirmed the phone checked in and the profile is non-removable', 'device_id': grant.get('device_id')}
+""")
+          replace("app.py", "Continue: install MDM + lock tests (NO erase)", "Continue: install locked MDM (NO erase)")
+          replace("app.py", "The app installs the KosherGuard MDM profile (removable, because iOS refuses a locked MDM profile), checks in with the server, then tests a separate non-removable restrictions profile.", "The app installs only the locked KosherGuard MDM profile and waits for the server to confirm non-removable enrollment. If Apple has not marked this phone eligible for non-removable MDM, setup stops without installing a removable profile.")
+          replace("app.py", "opts={'resume12':True,'extras':True}", "opts={'resume12':True}")
+          replace("app.py", "self.button('Install and test (no erase)',go,RED)", "self.button('Install locked MDM (no erase)',go,RED)")
+          replace("app.py", "self.clear();self.title('MDM installed (removable). Removal lock NOT proven')", "self.clear();self.title('Locked MDM installed and verified' if r.get('removal_locked') is True else 'MDM lock not verified')")
+          replace("app.py", "self.label('Now on the iPhone: Settings > General > VPN & Device Management > KosherGuard profile. Send a picture, including whether Remove Management is there (do not tap it). Also send the restrictions profile page. Then in the dashboard press Lock phone and tell me how many seconds until the phone locks.',11,RED,True)", "self.label('On the iPhone, open Settings > General > VPN & Device Management and confirm that Remove Management is absent. Do not try to remove the profile. Then test a dashboard Lock command separately; filtering is not verified by this installer.',11,RED,True)")
+          replace("README.md", "Build 7 fixes a real-phone enrollment failure: iOS refused the second cloud configuration write after our own supervision succeeded. Enrollment now verifies the matching certificate, installs the validated PayloadRemovalDisallowed profile without rewriting cloud setup, and waits for server ProfileList confirmation before claiming non-removable management. Existing phones may still fail that final lock check; a pending/failed result is not success. Future first-time supervision includes IsMDMUnremovable in its initial configuration. No extra erase is required to attempt enrollment on the already-supervised matching phone.", "Build 7 introduced the locked-profile attempt. The current installer additionally refuses to install when the phone does not report IsMDMUnremovable=true, validates PayloadRemovalDisallowed=true, and requires server confirmation before reporting a locked enrollment. It never treats a plist flag alone as proof.")
+          replace("README.md", "Build 12 proved erase, activation and supervision work, and that iOS refuses an MDM profile marked non-removable (\"A profile containing an MDM payload must be removable\"). Build 12 on an already supervised phone: installs the same enrollment profile as removable, asks the server to confirm check-in, then tests a SEPARATE non-removable restrictions profile (blocks Erase All Content and Settings and installing profiles from Settings). Whether those stop removal of the MDM profile is UNPROVEN; the app does not claim it. \"Remove test restrictions\" undoes the extra profile over USB. Instant push is tested by pressing Lock phone in the dashboard and timing it.", "The earlier Build 12 path installed the MDM profile as removable on an already supervised phone. That did not meet the product goal and has been removed from the normal setup path. The current code only installs a profile carrying PayloadRemovalDisallowed=true, first checks the device-reported IsMDMUnremovable flag, and stops if Apple has not marked the device eligible. It has no removable fallback. The server must confirm enrollment before the app reports the lock as verified. Apple controls whether an enrollment is eligible; a Windows installer or profile plist cannot override that policy. For supported non-removable enrollment, use Automated Device Enrollment through Apple Business Manager or Apple School Manager and assign the device to the KosherGuard MDM server. This code change is unit-tested only; it is not proof on a real iPhone.")
+          p = root / "tests/test_flow.py"
+          s = p.read_text()
+          s = s.replace("await e.enroll(D(),b'mock',lambda*x:None)", "await e.enroll(D(),plistlib.dumps({'PayloadRemovalDisallowed':True}),lambda*x:None)")
+          old = """   self.assertFalse(state['installed']);state['match']=True;state['readback']=False
+   await e.enroll(D(),plistlib.dumps({'PayloadRemovalDisallowed':True}),lambda*x:None)
+   self.assertTrue(state['installed']);state['readback']=True;state['listed']=False
+   with self.assertRaises(e.Pending):await e.enroll(D(),plistlib.dumps({'PayloadRemovalDisallowed':True}),lambda*x:None)
+   state['listed']=True;await e.enroll(D(),plistlib.dumps({'PayloadRemovalDisallowed':True}),lambda*x:None)
+"""
+          new = """   self.assertFalse(state['installed']);state['match']=True;state['readback']=False
+   with self.assertRaisesRegex(u.SetupError,'Automated Device Enrollment'):
+    await e.enroll(D(),plistlib.dumps({'PayloadRemovalDisallowed':True}),lambda*x:None)
+   self.assertFalse(state['installed']);state['readback']=True;state['listed']=False
+   with self.assertRaises(e.Pending):await e.enroll(D(),plistlib.dumps({'PayloadRemovalDisallowed':True}),lambda*x:None)
+   self.assertTrue(state['installed']);state['listed']=True
+   await e.enroll(D(),plistlib.dumps({'PayloadRemovalDisallowed':True}),lambda*x:None)
+"""
+          if old not in s: raise SystemExit("test expectation block not found")
+          s = s.replace(old, new)
+          marker = """class ResumeTests(unittest.IsolatedAsyncioTestCase):
+ async def test_needs_supervised_and_no_erase(self):
+  d=Dev()
+  with self.assertRaises(u.SetupError):
+   await e.run_flow(d,{'serial':'phone1','supervised':False},'Name','2125550100',{'resume12':True},lambda *x:None,lambda i:None,service=Svc())
+  self.assertEqual(d.ops,[])
+"""
+          extra = marker + """ async def test_nonremovable_gate_stops_before_dashboard_approval(self):
+  import types
+  class MC:
+   def __init__(self,*a):pass
+   async def __aenter__(self):return self
+   async def __aexit__(self,*a):pass
+   async def get_cloud_configuration(self):return {'IsSupervised':True,'IsMDMUnremovable':False}
+  fake=types.ModuleType('pymobiledevice3.services.mobile_config');fake.MobileConfigService=MC
+  class CountingService:
+   approvals=0
+   async def approve(self,*a):self.approvals+=1
+  svc=CountingService();d=Dev(True);d.client=None
+ profile=plistlib.dumps({'PayloadRemovalDisallowed':True})
+  with patch.dict(sys.modules,{'pymobiledevice3.services.mobile_config':fake}):
+   with self.assertRaisesRegex(u.SetupError,'Automated Device Enrollment'):
+ await e.run_resume_flow(d,{'serial':'phone1','supervised':True},'Name','2125550100',{'_mock_profile':profile},lambda*x:None,lambda*x:None,service=svc)
+ self.assertEqual(svc.approvals,0);self.assertEqual(d.ops,[])
+ async def test_resume_installs_only_locked_profile_and_requires_server_verification(self):
+  import types
+ state={'installed':False,'verified':False}
+  class MC:
+   def __init__(self,*a):pass
+   async def __aenter__(self):return self
+   async def __aexit__(self,*a):pass
+ async def get_cloud_configuration(self):return {'IsSupervised':True,'IsMDMUnremovable':True}
+ async def get_profile_list(self):return {'ProfileMetadata':{e.IDENT:{}} if state['installed'] else {}}
+   async def install_profile_silent(self,key,data):
+ if plistlib.loads(data).get('PayloadRemovalDisallowed') is not True:raise AssertionError('removable MDM profile was sent')
+ state['installed']=True
+ fake=types.ModuleType('pymobiledevice3.services.mobile_config');fake.MobileConfigService=MC
+  class VerifyService:
+ async def approve(self,*a):return {'token':'t','secret':'s','device_id':'d'}
+ async def verify(self,*a):state['verified']=True;return True
+ d=Dev(True);d.client=None;profile=plistlib.dumps({'PayloadRemovalDisallowed':True})
+  with patch.dict(sys.modules,{'pymobiledevice3.services.mobile_config':fake}):
+ result=await e.run_resume_flow(d,{'serial':'phone1','supervised':True},'Name','2125550100',{'_mock_profile':profile},lambda*x:None,lambda*x:None,service=VerifyService(),persist=lambda*x:None)
+ self.assertTrue(state['installed']);self.assertTrue(state['verified']);self.assertIs(result['removal_locked'],True)
+"""
+          if marker not in s: raise SystemExit("resume test marker not found")
+          p.write_text(s.replace(marker, extra))
+          PY
+          python -m compileall -q source
+          python -m unittest discover -s source/tests -v
+          rm -rf source/__pycache__ source/tests/__pycache__
+ rm -f "$ZIP"
+ (cd source && zip -qr "../$ZIP" .)
+ python - &lt;&lt;'PY'
+          from pathlib import Path
+ p=Path('.github/workflows/windows-build.yml')
+          s=p.read_text()
+          old="run: Get-ChildItem '*installer-source.zip' | Select-Object -First 1 | Expand-Archive -DestinationPath source"
+          new="run: Expand-Archive -Path '1-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-0-installer-source.zip' -DestinationPath source"
+          if old not in s: raise SystemExit('Windows build source selection not found')
+          p.write_text(s.replace(old,new))
+          PY
+ git config user.name "github-actions[bot]"
+ git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+ git add "$ZIP" .github/workflows/windows-build.yml
+          git commit -m "Build 25: enforce non-removable MDM enrollment"
+          git push origin HEAD
