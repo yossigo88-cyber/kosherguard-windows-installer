@@ -1,8 +1,8 @@
 name: Windows test build
 on:
   push:
-    branches: ['work/readonly-check-build26']
-    paths: ['build26-installer-source.zip', '.github/workflows/windows-build.yml']
+    branches: ['work/tryit-nonremovable-build27']
+    paths: ['build27-installer-source.zip', '.github/workflows/windows-build.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Extract source
-        run: Expand-Archive -Path 'build26-installer-source.zip' -DestinationPath source
+        run: Expand-Archive -Path 'build27-installer-source.zip' -DestinationPath source
       - name: Install free build dependencies
         run: python -m pip install -r source/requirements.txt pyinstaller==6.17.0
       - name: Run mocked safety tests
@@ -42,5 +42,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "test-build-26"
-          gh release create $tag source/dist/KosherGuard-Setup.exe source/dist/self-test.json source/dist/README.md source/dist/SHA256.txt --title 'KosherGuard Build 26: read-only phone check (test)' --target work/readonly-check-build26 --notes 'Build 26. Unsigned. Read-only: lists the profiles on the phone by name and reports Apple IsMDMUnremovable. Installs nothing, removes nothing, never erases. Mocked unit tests and a packaged self-test passed. No real iPhone result yet.' --prerelease
+          $tag = "test-build-27"
+          gh release create $tag source/dist/KosherGuard-Setup.exe source/dist/self-test.json source/dist/README.md source/dist/SHA256.txt --title 'KosherGuard Build 27: try non-removable enrollment (test)' --target work/tryit-nonremovable-build27 --notes 'Build 27. Unsigned. Adds one TRY IT button: sends the non-removable KosherGuard enrollment profile to the supervised spare phone once and shows Apples exact answer. No erase, no reset, nothing removed, no removable fallback. Mocked unit tests and a packaged self-test passed. No real iPhone result yet.' --prerelease
