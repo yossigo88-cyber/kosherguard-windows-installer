@@ -159,7 +159,7 @@ class App:
                 self.label('Test requires the recorded supervised spare. No erase or install is offered.',12,RED,True)
         else:
             self.label('This build is only for the same owner spare iPhone 8 recorded by the earlier clean-start test. No setup changes are offered for other phones.',12,RED,True)
-        self.label('Experimental LAB (separate from normal Build 24 setup — unverified on hardware):',10,NAVY,True)
+        self.label('Build 30 MDM lock test — unverified on physical hardware:',10,NAVY,True)
         self.button('Check the connected phone again',self.find,MUTED)
         self.button('Open local log folder',self.open_logs,MUTED)
     def resume_details(self):
@@ -180,7 +180,7 @@ class App:
         self.label('Interactive tests (no supervision key; each shows an Install prompt on the iPhone that you must tap):',11,INK,True)
         for code,desc in engine.KEYLESS_SHAPES:
             self.button(code+': '+desc,lambda c=code:self.keyless_run(c),RED)
-        self.label('USB-supervised tests below need this PC's matching supervision identity:',11,MUTED,True)
+        self.label("USB-supervised tests below need this PC's matching supervision identity:",11,MUTED,True)
         for code,desc in engine.LAB_SHAPES:
             self.button(code+': '+desc,lambda c=code:self.lab_run(c),RED)
         self.button('RESTORE: reinstall the standard MDM profile',lambda:self.lab_run('RESTORE'),GREEN)
@@ -211,7 +211,7 @@ class App:
         self.submit(engine.remove_lock_test(self.dev,self.progress),self.result)
     def fresh_details(self, continuation=False):
         self.clear(); self.title('Set up this iPhone')
-        self.label('The app will erase the phone, supervise it, install the one KosherGuard profile (set to not be removable) and check in with the server. No backup. Keep the cable plugged in the whole time.',11,INK)
+        self.label('The app will erase the phone, supervise it, attempt the locked KosherGuard MDM enrollment, and check in with the server. No backup. Keep the cable plugged in the whole time.',11,INK)
         self.name=self.entry('Customer name',value='Sample Customer' if self.preview else '')
         self.phone=self.entry('Customer phone number',value='2125550100' if self.preview else '')
         self.fresh_consent=tk.BooleanVar(value=continuation)
