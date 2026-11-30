@@ -184,7 +184,49 @@ class App:
         for code,desc in engine.LAB_SHAPES:
             self.button(code+': '+desc,lambda c=code:self.lab_run(c),RED)
         self.button('RESTORE: reinstall the standard MDM profile',lambda:self.lab_run('RESTORE'),GREEN)
+        self.button('C2: MobileBackup2 restore-path diagnostics (read-only)',self.c2_diagnostics,NAVY)
         self.button('Back',lambda:self.found(self.info),MUTED)
+
+    def c2_diagnostics(self):
+        if self.preview:
+            self.clear();self.title('C2: Restore-path diagnostics')
+            self.label('Preview only. No device, backup, restore, profile, or server operation was performed.',11,MUTED)
+            return
+        self.working('C2: reading supervision and backup metadata (no restore)')
+        async def inspect():
+            from pymobiledevice3.services.mobile_config import MobileConfigService
+            fresh=await self.dev.find()
+            if fresh.get('serial')!=self.info.get('serial'):
+                raise usb.SetupError('Connected phone changed. C2 stopped without making changes.')
+            async with MobileConfigService(self.dev.client) as mc:
+                cloud=await mc.get_cloud_configuration()
+                profiles=await mc.get_profile_list()
+            keys=('ConfigurationSource','IsSupervised','IsMDMUnremovable','IsMandatory','ConfigurationWasApplied','CloudConfigurationUIComplete','OrganizationName','OrganizationMagic')
+            lines=['C2 READ-ONLY REPORT','No backup restore, erase, profile install/removal, cloud-configuration write, or server enrollment was performed.',
+                   'Device: '+str(fresh.get('name'))+' / '+str(fresh.get('model')),
+                   'Serial: '+str(fresh.get('serial'))]
+            for k in keys: lines.append(k+' = '+repr(cloud.get(k) if isinstance(cloud,dict) else None))
+            meta=profiles.get('ProfileMetadata',{}) if isinstance(profiles,dict) else {}
+            lines.append('Installed profile identifiers: '+', '.join(sorted(meta.keys())))
+            root=usb.backups_root();lines.append('Local backup root: '+str(root))
+            try:
+                dirs=sorted((p for p in root.iterdir() if p.is_dir()),key=lambda p:p.stat().st_mtime,reverse=True)[:10] if root.exists() else []
+                lines.append('Local backup folders (newest 10): '+(', '.join(p.name for p in dirs) if dirs else 'none found'))
+                for p in dirs:
+                    for n in ('Manifest.plist','Status.plist','Info.plist'):
+                        q=p/n
+                        if q.exists():
+                            try:
+                                d=plistlib.loads(q.read_bytes());lines.append(p.name+'/'+n+': '+repr({k:d.get(k) for k in ('IsEncrypted','SnapshotState','ProductType','ProductVersion','Last Backup Date') if k in d}))
+                            except Exception as e: lines.append(p.name+'/'+n+': unreadable ('+type(e).__name__+')')
+            except OSError as e: lines.append('Backup folder inspection error: '+str(e))
+            return lines
+        def done(lines):
+            self.clear();self.title('C2: Restore-path diagnostic report')
+            self.label('Read-only inspection completed. This does not reproduce Tech Lockdown or prove non-removability.',11,RED,True)
+            self.select_box('\\n'.join(lines),height=18)
+            self.copy_button();self.button('Back to Build 31 lab',self.lab,NAVY)
+        self.submit(inspect(),done)
     def reset_details(self):
         self.clear();self.title('Erase and re-supervise this phone')
         self.label('Use only when this PC does not hold the supervision key. The app erases the phone, then supervises it with THIS PC key. No MDM, no restrictions, no server. Everything on the phone is lost. Keep the cable plugged in. Find My must be off.',11,INK)
