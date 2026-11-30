@@ -84,9 +84,9 @@ jobs:
       - name: Publish Build 29 test release
         shell: pwsh
         env:
-          GH_TOKEN: \${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "build-29-checker-\${{ github.run_number }}"
+          $tag = "build-29-checker-${{ github.run_number }}"
           gh release create $tag dist/KosherGuard-Build29-Check.exe dist/self-test.json dist/SHA256.txt dist/README.md --title "KosherGuard Build 29 iPhone ADE Checker" --notes "Read-only iPhone status checker. It does not install profiles, change cloud configuration, erase, restore, supervise, or enroll. Apple ADE assignment and activation are required for non-removable MDM. CI self-test is logic-only; no physical iPhone tested. Unsigned executable." --prerelease
 
   inspect-build27-source:
