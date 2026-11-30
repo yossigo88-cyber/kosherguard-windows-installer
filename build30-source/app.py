@@ -1,10 +1,11 @@
 """KosherGuard desktop setup. Preview mode never imports USB libraries or calls services."""
 import argparse, asyncio, queue, threading, time, os, sys, plistlib
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 import updater
 import setup_engine as engine
 import usb_engine as usb
+import mdm_package
 
 DARK='#102341'; NAVY='#142f59'; BLUE='#2475cf'; LIGHT='#eef5fe'; WHITE='#ffffff'; INK='#203047'; MUTED='#63758b'; RED='#b92832'; GREEN='#187752'
 
@@ -110,8 +111,46 @@ class App:
         self.label('This test build erases the phone. Use only your own test phone.',12,RED,True)
         self.label('Our own KosherGuard MDM. No Apple Business enrollment or third-party MDM. No phone changes happen during discovery.')
         self.button('Find my iPhone  →',self.find)
+        self.button('MDM-only package tools',self.mdm_package_screen,NAVY)
         self.button('Open KosherGuard dashboard',lambda:self.open_url(engine.BASE),NAVY)
         self.label('Apple Devices from Microsoft Store supplies the USB driver. A data-capable cable is required.',10,MUTED)
+    def mdm_package_screen(self):
+        self.clear(); self.title('KosherGuard MDM-only package')
+        self.label('This package stores only KosherGuard enrollment metadata. It contains no iPhone backup, personal data, device identity, SCEP challenge, or enrollment secret.',11,INK)
+        self.label('Important: a package or manually installed configuration profile cannot grant Apple Automated Device Enrollment (ADE) authorization or make manual MDM enrollment non-removable. The phone and Apple enrollment source must independently confirm that status.',11,RED,True)
+        self.button('Create / export MDM-only package',self.create_mdm_package,GREEN)
+        self.button('Validate an existing MDM-only package',self.inspect_mdm_package,NAVY)
+        self.button('Back',self.welcome,MUTED)
+    def create_mdm_package(self):
+        if self.preview:return self.working('Preview only: no file created')
+        path=filedialog.asksaveasfilename(title='Save KosherGuard MDM-only package',defaultextension='.kgpkg',filetypes=[('KosherGuard MDM package','*.kgpkg')],initialfile='KosherGuard-MDM.kgpkg')
+        if not path:return
+        try:
+            created=mdm_package.create_package(path)
+            checked=mdm_package.inspect_package(created)
+        except Exception as exc:
+            return self.error(exc)
+        self.clear();self.title('MDM-only package created')
+        self.label('Package created and integrity-checked. It contains metadata only; it does not enroll a phone or change any device settings.',11,GREEN,True)
+        self.label(str(created),10,MUTED)
+        self.label('Profile identifier: '+checked['profile_identifier'])
+        self.label('Fresh enrollment profile required: Yes')
+        self.label('Non-removable enrollment: NOT established by this package.',11,RED,True)
+        self.button('Open package tools',self.mdm_package_screen,NAVY)
+    def inspect_mdm_package(self):
+        if self.preview:return self.working('Preview only: no file inspected')
+        path=filedialog.askopenfilename(title='Select KosherGuard MDM-only package',filetypes=[('KosherGuard MDM package','*.kgpkg'),('ZIP package','*.zip')])
+        if not path:return
+        try: manifest=mdm_package.inspect_package(path)
+        except Exception as exc:return self.error(exc)
+        self.clear();self.title('Package validated')
+        self.label('Integrity and package contents are valid. No phone was contacted or changed.',11,GREEN,True)
+        self.label('Profile identifier: '+manifest['profile_identifier'])
+        self.label('MDM server: '+manifest['mdm_server'],10,MUTED)
+        self.label('Check-in server: '+manifest['checkin_server'],10,MUTED)
+        self.label('SCEP server: '+manifest['scep_server'],10,MUTED)
+        self.label('This is not an Apple ADE enrollment token and does not prove non-removability.',11,RED,True)
+        self.button('Open package tools',self.mdm_package_screen,NAVY)
     def open_url(self,url):
         if not self.preview:
             import webbrowser;webbrowser.open(url)
