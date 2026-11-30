@@ -14,8 +14,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Extract source
-        run: Get-ChildItem '*installer-source.zip' | Select-Object -First 1 | Expand-Archive -DestinationPath source
+      - name: Extract exact Build 15 source archive
+        shell: pwsh
+        run: |
+          $archive = '1-0-0-0-0-0-0-0-0-0-0-0-0-0-installer-source.zip'
+          if (!(Test-Path -LiteralPath $archive)) { throw "Expected Build 15 source archive not found: $archive" }
+          Write-Host "Using source archive: $archive"
+          Get-FileHash -LiteralPath $archive -Algorithm SHA256 | Format-List
+          Expand-Archive -LiteralPath $archive -DestinationPath source
       - name: Install free build dependencies
         run: python -m pip install -r source/requirements.txt pyinstaller==6.17.0
       - name: Run mocked safety tests
