@@ -22,7 +22,7 @@ class App:
         tk.Label(h,text='✦',font=('Segoe UI',22,'bold'),fg='#6db9ff',bg=DARK).pack(side='left')
         tk.Label(h,text='  KosherGuard',font=('Segoe UI',20,'bold'),fg=WHITE,bg=DARK).pack(side='left')
         tk.Label(h,text='PC SETUP',font=('Segoe UI',10,'bold'),fg='#b9d2f1',bg=DARK).pack(side='right')
-        footer='PREVIEW ONLY • Sample phone • No USB or network' if preview else 'Free • Local USB setup • Build 30 MDM lock diagnostics'
+        footer='PREVIEW ONLY • Sample phone • No USB or network' if preview else 'Free • Local USB setup • Build 31 MDM diagnostics'
         tk.Label(self.root,text=footer,font=('Segoe UI',9),bg=LIGHT,fg=MUTED,pady=12).pack(side='bottom',fill='x')
         w=tk.Frame(self.root,bg=WHITE);w.pack(fill='both',expand=True)
         self.canvas=tk.Canvas(w,bg=WHITE,highlightthickness=0);sb=tk.Scrollbar(w,command=self.canvas.yview);sb.pack(side='right',fill='y');self.canvas.pack(side='left',fill='both',expand=True);self.canvas.configure(yscrollcommand=sb.set)
@@ -73,6 +73,7 @@ class App:
     def copy_button(self):self.button('Copy all text + log',self.copy_all,MUTED)
     def title(self,text):return self.label(text,22,DARK,True)
     def button(self,text,fn,color=BLUE):
+        if hasattr(self,'screen_text'):self.screen_text.append(str(text))
         b=tk.Button(self.content,text=text,command=fn,bg=color,fg=WHITE,activebackground=NAVY,activeforeground=WHITE,font=('Segoe UI',12,'bold'),relief='flat',padx=20,pady=12,wraplength=580,justify='left',cursor='hand2');b.pack(anchor='w',pady=(7,7));return b
     def entry(self,text,show=None,value=''):
         self.label(text,10,INK,True);e=tk.Entry(self.content,font=('Segoe UI',12),show=show,relief='solid',bd=1);e.pack(fill='x',ipady=7,pady=(0,13));e.insert(0,value);return e
@@ -465,6 +466,10 @@ if __name__=='__main__':
         gui.root.update()
         gui.lab()
         gui.root.update()
+        required=['LAB: MDM install-shape tests (no erase)','C2: BACK UP → MobileBackup2 RESTORE → attempt locked MDM']
+        visible='\\n'.join(gui.screen_text)
+        missing=[x for x in required if x not in visible]
+        if missing: raise RuntimeError('Lab screen missing expected options: '+', '.join(missing))
         gui.reset_details()
         gui.root.update()
         gui.clear()
