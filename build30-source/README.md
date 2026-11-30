@@ -1,6 +1,6 @@
 # KosherGuard Build 30 — Build 15 MDM lock diagnostics
 
-This is a Windows test build based on the Build 15 installer line and its later USB/MDM setup engine. It keeps the normal KosherGuard MDM enrollment path and adds clearer experiments and failure reporting around removal resistance.
+This is a Windows test build on a branch rooted at the exact Build 15 commit. It preserves the original Build 15 source archive and carries forward the later USB/MDM setup engine from the Build 24 line. It keeps the normal KosherGuard MDM enrollment path and adds clearer experiments and failure reporting around removal resistance.
 
 ## What this build tests
 
