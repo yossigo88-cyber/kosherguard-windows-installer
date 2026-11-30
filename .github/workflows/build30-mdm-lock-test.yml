@@ -1,0 +1,47 @@
+name: Build 30 MDM lock diagnostic installer
+on:
+  push:
+    branches: [build-30-build15-mdm-lock-diagnostics]
+    paths:
+      - 'build30-source/**'
+      - '.github/workflows/build30-mdm-lock-test.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: python -m pip install -r build30-source/requirements.txt pyinstaller==6.17.0
+      - name: Run unit tests
+        working-directory: build30-source
+        run: python -m unittest discover -s tests -v
+      - name: Build Windows executable
+        working-directory: build30-source
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name KosherGuard-Build30 --collect-all pymobiledevice3 --collect-all zeroconf --hidden-import usb_engine --hidden-import setup_engine app.py
+      - name: Run packaged self-test without USB
+        working-directory: build30-source
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath '.\dist\KosherGuard-Build30.exe' -ArgumentList '--self-test', 'build30-self-test.json' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Executable exited with $($p.ExitCode)" }
+          if (!(Test-Path build30-self-test.json)) { throw 'Packaged self-test did not finish' }
+          $r = Get-Content build30-self-test.json | ConvertFrom-Json
+          if ($r.passed -ne $true -or $r.usb_called -ne $false) { throw 'Packaged self-test failed' }
+          Get-Content build30-self-test.json
+          Copy-Item build30-self-test.json dist/build30-self-test.json
+          Copy-Item README.md dist/README.md
+          Get-FileHash dist/KosherGuard-Build30.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+      - name: Publish test release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-30-test-${{ github.run_number }}"
+          gh release create $tag build30-source/dist/KosherGuard-Build30.exe build30-source/dist/build30-self-test.json build30-source/dist/README.md build30-source/dist/SHA256.txt --title 'KosherGuard Build 30 MDM lock diagnostic test' --notes 'Unsigned Windows test executable. Mocked tests and packaged preview/import self-test passed. No physical iPhone was tested by CI. Read README before connecting a spare phone.' --prerelease
