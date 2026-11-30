@@ -1,0 +1,43 @@
+name: Installer 31 Windows build
+on:
+  push:
+    branches: [build-31-mobilebackup2-diagnostics]
+    paths: ['build30-source/**', '.github/workflows/installer31.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: python -m pip install -r build30-source/requirements.txt pyinstaller==6.17.0
+      - name: Run unit tests
+        run: python -m unittest discover -s build30-source/tests -v
+      - name: Build Installer 31
+        working-directory: build30-source
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name KosherGuard-Installer31 --collect-all pymobiledevice3 --collect-all zeroconf --hidden-import usb_engine --hidden-import setup_engine app.py
+      - name: Run packaged self-test
+        working-directory: build30-source
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath '.\\dist\\KosherGuard-Installer31.exe' -ArgumentList '--self-test', 'self-test.json' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Executable exited with $($p.ExitCode)" }
+          if (!(Test-Path self-test.json)) { throw 'Self-test did not finish' }
+          $r = Get-Content self-test.json | ConvertFrom-Json
+          if ($r.passed -ne $true -or $r.usb_called -ne $false) { throw 'Self-test failed' }
+          Copy-Item self-test.json dist/self-test.json
+          Copy-Item README.md dist/README.md
+          Get-FileHash dist/KosherGuard-Installer31.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+      - name: Publish Installer 31
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "test-build-31"
+          gh release create $tag build30-source/dist/KosherGuard-Installer31.exe build30-source/dist/self-test.json build30-source/dist/README.md build30-source/dist/SHA256.txt --title 'KosherGuard Installer 31 — C2 restore-path diagnostics' --notes 'Unsigned Windows installer. C2 performs read-only supervision/profile/backup metadata inspection. It does not restore or modify backups, erase, install/remove profiles, or claim non-removable MDM. Unit tests and packaged self-test must pass. No physical iPhone tested.' --prerelease
