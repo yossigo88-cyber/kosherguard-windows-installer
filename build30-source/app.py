@@ -505,7 +505,9 @@ if __name__=='__main__':
         gui.root.update()
         gui.lab()
         gui.root.update()
-        required=['LAB: MDM install-shape tests (no erase)','C2 backup/restore experiment is disabled in this installer.']
+        gui.mdm_package_screen()
+        gui.root.update()
+        required=['LAB: MDM install-shape tests (no erase)','C2 backup/restore experiment is disabled in this installer.','KosherGuard MDM-only package','cannot grant Apple Automated Device Enrollment (ADE) authorization']
         visible='\\n'.join(gui.screen_text)
         missing=[x for x in required if x not in visible]
         if missing: raise RuntimeError('Lab screen missing expected diagnostics/safety notice: '+', '.join(missing))
