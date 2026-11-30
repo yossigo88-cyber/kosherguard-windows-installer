@@ -1,4 +1,4 @@
-name: Build 29 restore investigation
+name: Build 29 restore investigation and iPhone checker
 
 on:
   push:
@@ -9,42 +9,85 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   verify-and-package:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run Build 29 tests
+      - name: Run Build 29 evidence-tool tests
         run: python -m unittest discover -s build29/tests -v
-      - name: Package evidence verifier
+      - name: Build evidence verifier
         run: |
           python -m pip install pyinstaller==6.17.0
           python -m PyInstaller --noconfirm --clean --onefile --console --name KosherGuard-Build29-Evidence build29/supervision_evidence.py
-      - name: Run packaged self-test
+      - name: Run evidence verifier self-test
         shell: pwsh
         run: |
           $fixture = 'build29/examples/evidence.example.json'
           $output = & '.\dist\KosherGuard-Build29-Evidence.exe' $fixture
           if ($LASTEXITCODE -ne 0) { throw "Evidence verifier exited $LASTEXITCODE" }
-          $output | Out-File 'dist/self-test.json' -Encoding utf8
-          Get-FileHash 'dist/KosherGuard-Build29-Evidence.exe' -Algorithm SHA256 | Format-List | Out-File 'dist/SHA256.txt'
-          Copy-Item 'build29/README.md' 'dist/BUILD29-README.md'
-      - name: Upload Build 29 Windows diagnostic artifact
+          $output | Out-File 'dist/evidence-self-test.json' -Encoding utf8
+          Copy-Item 'build29/README.md' 'dist/BUILD29-EVIDENCE-README.md'
+          Get-FileHash 'dist/KosherGuard-Build29-Evidence.exe' -Algorithm SHA256 | Format-List | Out-File 'dist/evidence-SHA256.txt'
+      - name: Upload evidence verifier
         uses: actions/upload-artifact@v4
         with:
-          name: KosherGuard-Build29-Windows-Evidence-Tool
+          name: KosherGuard-Build29-Evidence-Tool
           path: |
             dist/KosherGuard-Build29-Evidence.exe
+            dist/evidence-self-test.json
+            dist/evidence-SHA256.txt
+            dist/BUILD29-EVIDENCE-README.md
+          if-no-files-found: error
+
+  build-iphone-preflight:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned dependencies
+        run: python -m pip install -r build29/installer/requirements.txt pyinstaller==6.17.0
+      - name: Run source self-test
+        run: python build29/installer/app.py --self-test build29-self-test.json
+      - name: Build Windows iPhone checker
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name KosherGuard-Build29-Check --collect-all pymobiledevice3 build29/installer/app.py
+      - name: Run packaged self-test and hash
+        shell: pwsh
+        run: |
+          $exe = '.\dist\KosherGuard-Build29-Check.exe'
+          & $exe --self-test '.\dist\self-test.json'
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path '.\dist\self-test.json')) { throw 'Packaged self-test failed' }
+          $test = Get-Content '.\dist\self-test.json' -Raw | ConvertFrom-Json
+          if ($test.passed -ne $true -or $test.usb_called -ne $false -or $test.device_changes -ne $false) { throw 'Safety self-test failed' }
+          Copy-Item 'build29/installer/README.md' 'dist/README.md'
+          Get-FileHash $exe -Algorithm SHA256 | Format-List | Out-File 'dist/SHA256.txt'
+      - name: Upload Build 29 iPhone checker
+        uses: actions/upload-artifact@v4
+        with:
+          name: KosherGuard-Build29-iPhone-ADE-Checker
+          path: |
+            dist/KosherGuard-Build29-Check.exe
             dist/self-test.json
             dist/SHA256.txt
-            dist/BUILD29-README.md
+            dist/README.md
           if-no-files-found: error
+      - name: Publish Build 29 test release
+        shell: pwsh
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          $tag = "build-29-checker-\${{ github.run_number }}"
+          gh release create $tag dist/KosherGuard-Build29-Check.exe dist/self-test.json dist/SHA256.txt dist/README.md --title "KosherGuard Build 29 iPhone ADE Checker" --notes "Read-only iPhone status checker. It does not install profiles, change cloud configuration, erase, restore, supervise, or enroll. Apple ADE assignment and activation are required for non-removable MDM. CI self-test is logic-only; no physical iPhone tested. Unsigned executable." --prerelease
 
   inspect-build27-source:
     runs-on: windows-2022
