@@ -9,6 +9,7 @@ non-removable; the device must report that status independently.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import zipfile
 from pathlib import Path
@@ -53,7 +54,7 @@ def inspect_package(source: str | Path) -> dict:
         manifest = json.loads(archive.read(MANIFEST_NAME))
     digest = manifest.pop("manifest_sha256", None)
     canonical = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    if not isinstance(digest, str) or not hashlib.compare_digest(
+    if not isinstance(digest, str) or not hmac.compare_digest(
         digest, hashlib.sha256(canonical).hexdigest()
     ):
         raise ValueError("MDM package manifest integrity check failed.")
