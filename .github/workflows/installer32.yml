@@ -33,7 +33,7 @@ jobs:
           $stream = [System.IO.File]::OpenRead($exe)
           try { $a = $stream.ReadByte(); $b = $stream.ReadByte() } finally { $stream.Dispose() }
           if ($a -ne 0x4D -or $b -ne 0x5A) { throw 'Installer does not have a Windows PE/DOS MZ header' }
-          python app.py --preview
+          python app.py --self-test self-test.json
           $report = @{
             passed = $true
             package_ui = 'MDM-only export and integrity validation screen previewed'
