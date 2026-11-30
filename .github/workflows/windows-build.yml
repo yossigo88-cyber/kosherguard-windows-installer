@@ -22,6 +22,13 @@ jobs:
           Write-Host "Using source archive: $archive"
           Get-FileHash -LiteralPath $archive -Algorithm SHA256 | Format-List
           Expand-Archive -LiteralPath $archive -DestinationPath source
+      - name: Preserve extracted Build 15 source for code review
+        uses: actions/upload-artifact@v4
+        with:
+          name: build15-source-review
+          path: source/
+          if-no-files-found: error
+          retention-days: 3
       - name: Install free build dependencies
         run: python -m pip install -r source/requirements.txt pyinstaller==6.17.0
       - name: Run mocked safety tests
