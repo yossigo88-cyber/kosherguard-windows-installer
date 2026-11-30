@@ -41,3 +41,5 @@ jobs:
         run: |
           $tag = "test-build-31"
           gh release create $tag build30-source/dist/KosherGuard-Installer31.exe build30-source/dist/self-test.json build30-source/dist/README.md build30-source/dist/SHA256.txt --title 'KosherGuard Installer 31 — C2 restore-path diagnostics' --notes 'Unsigned Windows installer. C2 requires explicit owner confirmation, creates a local backup, restores it to the same connected iPhone using the existing MobileBackup2 restore routine, re-applies supervision through the existing supported flow, and attempts the test MDM profile. Restore can change device data/settings. This is an experiment, not a guarantee of non-removable MDM; check the iPhone Settings result. Unit tests and packaged self-test must pass. No physical iPhone tested.' --prerelease
+
+# Re-trigger Windows packaging after correcting the C2 release notes.
