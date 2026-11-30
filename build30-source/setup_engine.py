@@ -589,6 +589,65 @@ async def run_lab(dev, info, options, progress):
         raise usb.SetupError('Phone is not confirmed supervised. Nothing changed.')
     if not await identity_matches(dev):
         raise usb.SetupError('This PC does not hold the supervision identity for this phone. Nothing changed.')
+    if shape == 'C2':
+        if options.get('consent') is not True or options.get('backup_confirmed') is not True or options.get('phrase') != 'RESTORE C2':
+            raise usb.SetupError('C2 requires owner consent, backup confirmation, and the exact phrase RESTORE C2. Nothing was changed.')
+        from pymobiledevice3.services.mobile_config import MobileConfigService
+        async with MobileConfigService(dev.client) as mc:
+            before = await mc.get_profile_list()
+            cloud_before = await mc.get_cloud_configuration()
+        existing = before.get('ProfileMetadata', {}) if isinstance(before, dict) else {}
+        if IDENT in existing:
+            raise usb.SetupError('C2 stopped before backup: the KosherGuard MDM profile is already installed. C2 will not remove or replace an existing management profile. Use a phone with no KosherGuard MDM profile.')
+        notes = ['C2 RESTORE EXPERIMENT', 'No erase or ADE enrollment. No hidden backup injection or device-identity changes.',
+                 'Before restore: ' + (' | '.join(summarize_profiles(before)) or 'no profiles'),
+                 'Before restore cloud flags: IsSupervised=' + repr((cloud_before or {}).get('IsSupervised')) +
+                 ', ConfigurationSource=' + repr((cloud_before or {}).get('ConfigurationSource')) +
+                 ', IsMDMUnremovable=' + repr((cloud_before or {}).get('IsMDMUnremovable'))]
+        password = options.get('password', '')
+        usb.add_secret(password)
+        progress('C2 step 1/4: creating and verifying a full local backup…')
+        backup = await dev.backup_to_pc(progress, password=password)
+        notes.append('Verified full backup: ' + str(backup.get('folder')) +
+                     '; files=' + str(backup.get('files')) + '; size=' + str(backup.get('size')))
+        progress('C2 step 2/4: restoring that backup to the SAME iPhone with MobileBackup2…')
+        restored = await dev.restore_from_pc(backup['folder'], progress, password=password)
+        notes.append('MobileBackup2 restore completed: ' + repr(restored))
+        progress('C2 step 3/4: verifying supervision survived the restore…')
+        await dev.ensure_supervised(progress)
+        async with MobileConfigService(dev.client) as mc:
+            cloud_after_restore = await mc.get_cloud_configuration()
+            profiles_after_restore = await mc.get_profile_list()
+        notes.append('After restore cloud flags: IsSupervised=' + repr((cloud_after_restore or {}).get('IsSupervised')) +
+                     ', ConfigurationSource=' + repr((cloud_after_restore or {}).get('ConfigurationSource')) +
+                     ', IsMDMUnremovable=' + repr((cloud_after_restore or {}).get('IsMDMUnremovable')))
+        notes.append('Profiles after restore, before MDM attempt: ' +
+                     (' | '.join(summarize_profiles(profiles_after_restore)) or 'no profiles'))
+        if IDENT in profiles_after_restore.get('ProfileMetadata', {}):
+            notes.append('STOP: KosherGuard MDM unexpectedly appeared during restore; no second install was attempted.')
+            return {'lab': True, 'notes': notes, 'profiles': summarize_profiles(profiles_after_restore)}
+        progress('C2 step 4/4: attempting the locked KosherGuard MDM profile after restore…')
+        key = usb.get_identity()
+        data = lab_profile('L1', await asyncio.to_thread(bundled_profile, False))
+        outcome = 'ACCEPTED'
+        try:
+            async with MobileConfigService(dev.client) as mc:
+                await mc.install_profile_silent(key, data)
+        except Exception as err:
+            outcome = 'REFUSED: ' + usb._redact(readable_error(err))
+            notes.append('iOS install error: ' + usb._redact(str(err))[:500])
+        async with MobileConfigService(dev.client) as mc:
+            after = await mc.get_profile_list()
+            cfg = await mc.get_cloud_configuration()
+        installed = IDENT in after.get('ProfileMetadata', {})
+        notes.insert(0, 'Locked MDM attempt after MobileBackup2 restore: ' + outcome)
+        notes.append('MDM profile present after attempt: ' + str(installed))
+        notes.append('After attempt cloud flags: IsSupervised=' + repr((cfg or {}).get('IsSupervised')) +
+                     ', ConfigurationSource=' + repr((cfg or {}).get('ConfigurationSource')) +
+                     ', IsMDMUnremovable=' + repr((cfg or {}).get('IsMDMUnremovable')))
+        notes.extend(mdm_lock_diagnostics(cfg, data, outcome, installed))
+        notes.append('IMPORTANT: if the profile appears, verify Remove Management in iPhone Settings. Profile presence alone is not proof of non-removability.')
+        return {'lab': True, 'notes': notes, 'profiles': summarize_profiles(after)}
     if shape == 'C1':
         return await run_cloud_test(dev, progress)
     from pymobiledevice3.services.mobile_config import MobileConfigService
