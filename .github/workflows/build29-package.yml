@@ -1,0 +1,41 @@
+name: Build 29 Windows Test Package
+on:
+  push:
+    branches:
+      - build-29-restore-aware-supervision
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Validate PowerShell script
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/installer/Build29-Installer.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+      - name: Assemble package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item Start-Build29.bat dist/
+          Copy-Item installer dist/ -Recurse
+          Copy-Item tools dist/ -Recurse
+          Copy-Item docs/BUILD-29-IPHONE-TEST-INSTALLER.md dist/
+          "KosherGuard Build 29 Windows test package. Run Start-Build29.bat. Generates a standard removable iOS DNS-over-HTTPS profile; it does not enroll MDM, supervise iPhone, or make management non-removable." | Set-Content dist/README-FIRST.txt
+          Compress-Archive -Path dist/* -DestinationPath KosherGuard-Build29-Windows-Test.zip -Force
+      - name: Upload Windows test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: KosherGuard-Build29-Windows-Test
+          path: KosherGuard-Build29-Windows-Test.zip
+          if-no-files-found: error
+          retention-days: 30
