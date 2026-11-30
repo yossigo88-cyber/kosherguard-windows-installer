@@ -37,3 +37,14 @@ GitHub Actions builds the unsigned Windows executable and runs the mocked unit t
 ## Recovery
 
 The **RESTORE** test puts the normal KosherGuard MDM enrollment profile back. If that step fails, keep the phone connected, save the full local log, and use the normal owner recovery process. Do not repeat an erase or attempt a second setup based on an ambiguous screen.
+
+
+## Build 32 — MDM-only package utility
+
+Build 32 adds **MDM-only package export and integrity validation** in the Windows app. The `.kgpkg` archive contains only a manifest describing the KosherGuard enrollment endpoints and profile identifier. It does not contain a phone backup, personal data, a device identity, a live SCEP challenge, or an enrollment secret. A fresh profile must still be obtained from the KosherGuard server when an enrollment is performed.
+
+This package is a transport/metadata container, **not an Apple enrollment authorization**. It cannot assign a device to Automated Device Enrollment (ADE), change the device's enrollment source, or make manually installed MDM non-removable. Build 32 therefore does not claim non-removability based on package creation or successful integrity validation. Confirm the actual enrollment source and device-reported management state separately.
+
+The package tools do not connect to or change an iPhone. The existing phone setup flows remain separate and may have their own erase/installation effects; read each confirmation screen before proceeding.
+
+CI runs the Python unit tests, packages the Windows EXE, checks its PE header, and runs the app's existing preview self-test. These checks do not prove the EXE works on a physical PC or that an iPhone has non-removable MDM.
