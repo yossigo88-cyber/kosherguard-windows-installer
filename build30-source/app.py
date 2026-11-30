@@ -185,7 +185,7 @@ class App:
         for code,desc in engine.LAB_SHAPES:
             self.button(code+': '+desc,lambda c=code:self.lab_run(c),RED)
         self.button('RESTORE: reinstall the standard MDM profile',lambda:self.lab_run('RESTORE'),GREEN)
-        self.button('C2: BACK UP → MobileBackup2 RESTORE → attempt locked MDM',self.c2_details,RED)
+        self.label('C2 backup/restore experiment is disabled in this installer. It is not an Apple-supported method for making MDM non-removable.',11,RED,True)
         self.button('Back',lambda:self.found(self.info),MUTED)
 
     def c2_details(self):
@@ -466,10 +466,11 @@ if __name__=='__main__':
         gui.root.update()
         gui.lab()
         gui.root.update()
-        required=['LAB: MDM install-shape tests (no erase)','C2: BACK UP → MobileBackup2 RESTORE → attempt locked MDM']
+        required=['LAB: MDM install-shape tests (no erase)','C2 backup/restore experiment is disabled in this installer.']
         visible='\\n'.join(gui.screen_text)
         missing=[x for x in required if x not in visible]
-        if missing: raise RuntimeError('Lab screen missing expected options: '+', '.join(missing))
+        if missing: raise RuntimeError('Lab screen missing expected diagnostics/safety notice: '+', '.join(missing))
+        if 'C2: BACK UP' in visible: raise RuntimeError('Unsafe C2 backup/restore action must not be visible')
         gui.reset_details()
         gui.root.update()
         gui.clear()
