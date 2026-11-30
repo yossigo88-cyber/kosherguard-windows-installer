@@ -231,7 +231,7 @@ class App:
 
     def c2_details(self):
         self.clear();self.title('C2: Restore, then attempt locked MDM')
-        self.label('This is a real restore-path experiment on the connected supervised spare iPhone. It first makes and verifies a full local backup, restores that backup to the SAME phone using the existing MobileBackup2 restore engine (which preserves supervision by excluding selected management/settings records), then attempts the locked MDM profile and records iOS response + cloud flags.',11,INK)
+        self.label('This test makes and verifies a full MobileBackup2 backup, inventories CloudConfigurationDetails.plist, CloudConfigurationSetAsideDetails.plist, and MCMeta.plist records (including readable flag values where possible), restores the backup to the SAME phone using the current filtered restore path, then attempts the locked MDM profile and records iOS response + cloud flags. The artifact inventory JSON is saved beside the backup.',11,INK)
         self.label('This does NOT inject hidden CloudConfigurationDetails, change device identity, bypass Apple enrollment policy, or guarantee non-removability. The restore may change phone data/settings. Keep the phone connected and do not interrupt it.',11,RED,True)
         self.c2_consent=tk.BooleanVar(value=False);self.c2_backup=tk.BooleanVar(value=False)
         self.check('This is my own spare iPhone. I authorize a full local backup and restore to this same phone, and I have separately saved anything important.',self.c2_consent)
