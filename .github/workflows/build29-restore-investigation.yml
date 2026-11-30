@@ -45,3 +45,29 @@ jobs:
             dist/SHA256.txt
             dist/BUILD29-README.md
           if-no-files-found: error
+
+  inspect-build27-source:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Build 27 source snapshot
+        uses: actions/checkout@v4
+        with:
+          ref: work/tryit-nonremovable-build27
+          path: prior
+      - name: Extract Build 27 installer source
+        shell: pwsh
+        run: |
+          $archive = 'prior/build27-installer-source.zip'
+          if (!(Test-Path $archive)) { throw 'Build 27 source archive missing' }
+          Expand-Archive -LiteralPath $archive -DestinationPath build27-source
+          Get-ChildItem build27-source -Recurse -File | Select-Object FullName,Length
+      - name: Run Build 27 mocked tests
+        run: python -m unittest discover -s build27-source/tests -v
+      - name: Upload exact Build 27 source for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: KosherGuard-Build27-Source-Review
+          path: build27-source/
+          if-no-files-found: error
+          retention-days: 7
