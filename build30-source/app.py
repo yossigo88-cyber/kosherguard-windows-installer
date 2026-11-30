@@ -506,7 +506,7 @@ if __name__=='__main__':
         gui.lab()
         gui.root.update()
         lab_visible='\\n'.join(gui.screen_text)
-        lab_required=['LAB: MDM install-shape tests (no erase)','C2 backup/restore experiment is disabled in this installer.']
+        lab_required=['Build 30: MDM lock experiments','C2 backup/restore experiment is disabled in this installer.']
         missing=[x for x in lab_required if x not in lab_visible]
         if missing: raise RuntimeError('Lab screen missing expected diagnostics/safety notice: '+', '.join(missing))
         if 'C2: BACK UP' in lab_visible: raise RuntimeError('Unsafe C2 backup/restore action must not be visible')
