@@ -1,5 +1,5 @@
 """KosherGuard desktop setup. Preview mode never imports USB libraries or calls services."""
-import argparse, asyncio, queue, threading, time, os, sys
+import argparse, asyncio, queue, threading, time, os, sys, plistlib
 import tkinter as tk
 from tkinter import ttk, messagebox
 import updater
