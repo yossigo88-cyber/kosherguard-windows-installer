@@ -41,6 +41,6 @@ jobs:
         run: |
           $tag = "test-build-31"
           gh release upload $tag build30-source/dist/KosherGuard-Setup.exe build30-source/dist/self-test.json build30-source/dist/README.md build30-source/dist/SHA256.txt --clobber
-          gh release edit $tag --title 'KosherGuard Installer 31 — corrected lab diagnostics menu' --notes 'Corrected Build 31 installer. The packaged self-test explicitly verifies that the supervised-phone lab screen contains the LAB and C2 options. C2 requires explicit owner confirmation, creates a local backup, restores it to the same connected iPhone using the existing MobileBackup2 restore routine, and attempts the test MDM profile. Restore can change device data/settings. This is an experiment, not a guarantee of non-removable MDM. No physical iPhone tested.' --prerelease
+          gh release edit $tag --title 'KosherGuard Installer 31 — corrected lab diagnostics menu' --notes 'Corrected Build 31 installer. The packaged self-test verifies the LAB diagnostics screen and confirms the unsupported C2 backup/restore action is not exposed. No physical iPhone test is claimed. This installer does not make MDM enrollment non-removable.' --prerelease
 
 # Re-trigger Windows packaging after correcting the C2 release notes.
