@@ -1,5 +1,9 @@
 name: Build 29 restore investigation and iPhone checker
 
+concurrency:
+  group: build-29-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [build-29-restore-aware-supervision]
@@ -89,32 +93,3 @@ jobs:
           $tag = "build-29-checker-${{ github.run_number }}"
           gh release create $tag dist/KosherGuard-Build29-Check.exe dist/self-test.json dist/SHA256.txt dist/README.md --title "KosherGuard Build 29 iPhone ADE Checker" --notes "Read-only iPhone status checker. It does not install profiles, change cloud configuration, erase, restore, supervise, or enroll. Apple ADE assignment and activation are required for non-removable MDM. CI self-test is logic-only; no physical iPhone tested. Unsigned executable." --prerelease
 
-  inspect-build27-source:
-    runs-on: windows-2022
-    timeout-minutes: 10
-    steps:
-      - name: Checkout Build 27 source snapshot
-        uses: actions/checkout@v4
-        with:
-          ref: work/tryit-nonremovable-build27
-          path: prior
-      - name: Extract Build 27 installer source
-        shell: pwsh
-        run: |
-          $archive = 'prior/build27-installer-source.zip'
-          if (!(Test-Path $archive)) { throw 'Build 27 source archive missing' }
-          Expand-Archive -LiteralPath $archive -DestinationPath build27-source
-          Get-ChildItem build27-source -Recurse -File | Select-Object FullName,Length
-      - name: Install Build 27 test dependencies
-        run: python -m pip install -r build27-source/requirements.txt
-      - name: Run Build 27 mocked tests
-        run: python -m unittest discover -s build27-source/tests -v
-        continue-on-error: true
-      - name: Upload exact Build 27 source for review
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: KosherGuard-Build27-Source-Review
-          path: build27-source/
-          if-no-files-found: error
-          retention-days: 7
