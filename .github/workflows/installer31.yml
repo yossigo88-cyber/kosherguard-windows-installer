@@ -26,7 +26,7 @@ jobs:
         working-directory: build30-source
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath '.\\dist\\KosherGuard-Installer31.exe' -ArgumentList '--self-test', 'self-test.json' -Wait -PassThru
+          $p = Start-Process -FilePath '.\dist\KosherGuard-Installer31.exe' -ArgumentList '--self-test', 'self-test.json' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable exited with $($p.ExitCode)" }
           if (!(Test-Path self-test.json)) { throw 'Self-test did not finish' }
           $r = Get-Content self-test.json | ConvertFrom-Json
