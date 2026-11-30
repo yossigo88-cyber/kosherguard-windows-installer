@@ -599,7 +599,7 @@ async def run_lab(dev, info, options, progress):
         existing = before.get('ProfileMetadata', {}) if isinstance(before, dict) else {}
         if IDENT in existing:
             raise usb.SetupError('C2 stopped before backup: the KosherGuard MDM profile is already installed. C2 will not remove or replace an existing management profile. Use a phone with no KosherGuard MDM profile.')
-        notes = ['C2 RESTORE EXPERIMENT', 'No erase or ADE enrollment. No hidden backup injection or device-identity changes.',
+        notes = ['C2 RESTORE EXPERIMENT', 'No erase or ADE enrollment. The backup inventory records Grok-named enrollment artifacts and their readable values; restore remains the existing filtered MobileBackup2 path.',
                  'Before restore: ' + (' | '.join(summarize_profiles(before)) or 'no profiles'),
                  'Before restore cloud flags: IsSupervised=' + repr((cloud_before or {}).get('IsSupervised')) +
                  ', ConfigurationSource=' + repr((cloud_before or {}).get('ConfigurationSource')) +
@@ -610,6 +610,9 @@ async def run_lab(dev, info, options, progress):
         backup = await dev.backup_to_pc(progress, password=password)
         notes.append('Verified full backup: ' + str(backup.get('folder')) +
                      '; files=' + str(backup.get('files')) + '; size=' + str(backup.get('size')))
+        notes.append('Grok artifact inventory: ' + str(backup.get('enrollment_artifacts_found', 0)) +
+                     ' matching backup records; report=' + str(backup.get('enrollment_artifact_report', 'not generated')) +
+                     '; encrypted=' + str(backup.get('enrollment_backup_encrypted', 'unknown')))
         progress('C2 step 2/4: restoring that backup to the SAME iPhone with MobileBackup2…')
         restored = await dev.restore_from_pc(backup['folder'], progress, password=password)
         notes.append('MobileBackup2 restore completed: ' + repr(restored))
