@@ -1,0 +1,47 @@
+name: Build 29 restore investigation
+
+on:
+  push:
+    branches: [build-29-restore-aware-supervision]
+    paths:
+      - 'build29/**'
+      - '.github/workflows/build29-restore-investigation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-package:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run Build 29 tests
+        run: python -m unittest discover -s build29/tests -v
+      - name: Package evidence verifier
+        run: |
+          python -m pip install pyinstaller==6.17.0
+          python -m PyInstaller --noconfirm --clean --onefile --console --name KosherGuard-Build29-Evidence build29/supervision_evidence.py
+      - name: Run packaged self-test
+        shell: pwsh
+        run: |
+          $fixture = 'build29/examples/evidence.example.json'
+          $output = & '.\dist\KosherGuard-Build29-Evidence.exe' $fixture
+          if ($LASTEXITCODE -ne 0) { throw "Evidence verifier exited $LASTEXITCODE" }
+          $output | Out-File 'dist/self-test.json' -Encoding utf8
+          Get-FileHash 'dist/KosherGuard-Build29-Evidence.exe' -Algorithm SHA256 | Format-List | Out-File 'dist/SHA256.txt'
+          Copy-Item 'build29/README.md' 'dist/BUILD29-README.md'
+      - name: Upload Build 29 Windows diagnostic artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KosherGuard-Build29-Windows-Evidence-Tool
+          path: |
+            dist/KosherGuard-Build29-Evidence.exe
+            dist/self-test.json
+            dist/SHA256.txt
+            dist/BUILD29-README.md
+          if-no-files-found: error
