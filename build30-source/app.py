@@ -180,6 +180,7 @@ class App:
             self.button('Continue: install MDM + lock tests (NO erase)  →',self.resume_details,RED)
             self.button('Remove test restrictions from the phone (no erase)',self.remove_tests,NAVY)
             self.button('LAB: MDM install-shape tests (no erase)',self.lab,NAVY)
+            self.button('MobileBackup2 C2 restore + MDM test',self.c2_details,RED)
             self.button('Erase and re-supervise with THIS PC (wipes the phone)',self.reset_details,RED)
         elif saved.get('experiment')=='fresh' and saved.get('udid')==info.get('serial') and saved.get('phase') in ('erased','supervised'):
             self.label('The phone was already erased by this app. Continue without erasing again.',12,RED,True)
@@ -224,7 +225,8 @@ class App:
         for code,desc in engine.LAB_SHAPES:
             self.button(code+': '+desc,lambda c=code:self.lab_run(c),RED)
         self.button('RESTORE: reinstall the standard MDM profile',lambda:self.lab_run('RESTORE'),GREEN)
-        self.label('C2 backup/restore experiment is disabled in this installer. It is not an Apple-supported method for making MDM non-removable.',11,RED,True)
+        self.label('C2 is available below: a verified same-device MobileBackup2 backup/restore followed by a real iOS MDM install attempt and cloud-configuration readback. It does not inject Apple ADE records or create ADE authorization.',11,RED,True)
+        self.button('Start MobileBackup2 C2 restore experiment',self.c2_details,RED)
         self.button('Back',lambda:self.found(self.info),MUTED)
 
     def c2_details(self):
