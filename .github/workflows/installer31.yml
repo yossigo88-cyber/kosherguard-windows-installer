@@ -21,26 +21,26 @@ jobs:
         run: python -m unittest discover -s build30-source/tests -v
       - name: Build Installer 31
         working-directory: build30-source
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name KosherGuard-Installer31 --collect-all pymobiledevice3 --collect-all zeroconf --hidden-import usb_engine --hidden-import setup_engine app.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name KosherGuard-Setup --collect-all pymobiledevice3 --collect-all zeroconf --hidden-import usb_engine --hidden-import setup_engine app.py
       - name: Run packaged self-test
         working-directory: build30-source
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath '.\dist\KosherGuard-Installer31.exe' -ArgumentList '--self-test', 'self-test.json' -Wait -PassThru
+          $p = Start-Process -FilePath '.\dist\KosherGuard-Setup.exe' -ArgumentList '--self-test', 'self-test.json' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable exited with $($p.ExitCode)" }
           if (!(Test-Path self-test.json)) { throw 'Self-test did not finish' }
           $r = Get-Content self-test.json | ConvertFrom-Json
           if ($r.passed -ne $true -or $r.usb_called -ne $false) { throw 'Self-test failed' }
           Copy-Item self-test.json dist/self-test.json
           Copy-Item README.md dist/README.md
-          Get-FileHash dist/KosherGuard-Installer31.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+          Get-FileHash dist/KosherGuard-Setup.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
       - name: Publish Installer 31
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "test-build-31"
-          gh release upload $tag build30-source/dist/KosherGuard-Installer31.exe build30-source/dist/self-test.json build30-source/dist/README.md build30-source/dist/SHA256.txt --clobber
+          gh release upload $tag build30-source/dist/KosherGuard-Setup.exe build30-source/dist/self-test.json build30-source/dist/README.md build30-source/dist/SHA256.txt --clobber
           gh release edit $tag --title 'KosherGuard Installer 31 — corrected lab diagnostics menu' --notes 'Corrected Build 31 installer. The packaged self-test explicitly verifies that the supervised-phone lab screen contains the LAB and C2 options. C2 requires explicit owner confirmation, creates a local backup, restores it to the same connected iPhone using the existing MobileBackup2 restore routine, and attempts the test MDM profile. Restore can change device data/settings. This is an experiment, not a guarantee of non-removable MDM. No physical iPhone tested.' --prerelease
 
 # Re-trigger Windows packaging after correcting the C2 release notes.
