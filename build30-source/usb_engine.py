@@ -303,6 +303,67 @@ def verify_backup(backup_dir: Path, udid: str | None=None, password: str='') -> 
     log(f'verify_backup OK: {info}')
     return info
 
+
+ENROLLMENT_ARTIFACT_NAMES = (
+    'CloudConfigurationDetails.plist',
+    'CloudConfigurationSetAsideDetails.plist',
+    'MCMeta.plist',
+)
+
+def inspect_enrollment_artifacts(backup_dir: Path, udid: str | None=None, password: str='') -> dict:
+    """Inventory enrollment-related backup records without modifying or restoring them."""
+    backup_dir = Path(backup_dir)
+    dd = _device_dir(backup_dir, udid)
+    manifest = _read_manifest_plist(dd)
+    encrypted = bool(manifest.get('IsEncrypted', False))
+    with tempfile.TemporaryDirectory() as td:
+        db = dd / 'Manifest.db'
+        if encrypted:
+            db = Path(td) / 'Manifest.sqlite'
+            _decrypt_manifest_db(dd, password, db)
+        with closing(sqlite3.connect(str(db))) as c:
+            rows = c.execute('SELECT fileID, domain, relativePath, flags FROM Files').fetchall()
+    records = []
+    for file_id, domain, relative_path, flags in rows:
+        path_text = str(relative_path or '')
+        base = Path(path_text).name
+        if base not in ENROLLMENT_ARTIFACT_NAMES and not any(x.lower() in path_text.lower() for x in ('cloudconfigurationdetails', 'cloudconfigurationsetAsidedetails', 'mcmeta')):
+            continue
+        blob = dd / str(file_id)[:2] / str(file_id)
+        item = {'name': base or path_text, 'domain': str(domain or ''), 'relative_path': path_text,
+                'file_id': str(file_id), 'backup_blob_present': blob.is_file(), 'flags': flags,
+                'plist_readable': None, 'selected_values': {}}
+        if blob.is_file() and not encrypted:
+            try:
+                value = plistlib.loads(blob.read_bytes())
+                item['plist_readable'] = isinstance(value, dict)
+                if isinstance(value, dict):
+                    for key in ('IsMDMUnremovable', 'IsSupervised', 'OrganizationName',
+                                'ConfigurationSource', 'ConfigurationWasApplied',
+                                'CloudConfigurationUIComplete', 'PayloadRemovalDisallowed'):
+                        if key in value and isinstance(value[key], (str, int, float, bool)):
+                            item['selected_values'][key] = value[key]
+            except Exception as exc:
+                item['plist_error'] = type(exc).__name__
+        elif blob.is_file() and encrypted:
+            item['plist_readable'] = False
+            item['note'] = 'Backup is encrypted; artifact payload not decoded by this inventory pass.'
+        records.append(item)
+    report = {
+        'backup_folder': str(backup_dir),
+        'device_backup_id': dd.name,
+        'backup_encrypted': encrypted,
+        'manifest_records_scanned': len(rows),
+        'target_names': list(ENROLLMENT_ARTIFACT_NAMES),
+        'found_count': len(records),
+        'records': records,
+        'interpretation': 'Inventory only. Presence or plist values do not prove iOS accepted supervision or non-removable MDM.'
+    }
+    target = backup_dir / 'KosherGuard-enrollment-artifact-inventory.json'
+    target.write_text(json.dumps(report, indent=2, default=str), encoding='utf-8')
+    log('Enrollment artifact inventory: ' + json.dumps({k: report[k] for k in ('backup_encrypted','manifest_records_scanned','found_count')}))
+    return report
+
 def find_backups(udid: str) -> list:
     out = []
     root = backups_root()
@@ -812,6 +873,10 @@ class RealDevice:
         progress('Checking the backup (every file)...', 100)
         try:
             info = await asyncio.to_thread(verify_backup, bdir, udid, password)
+            artifacts = await asyncio.to_thread(inspect_enrollment_artifacts, bdir, udid, password)
+            info['enrollment_artifact_report'] = str(bdir / 'KosherGuard-enrollment-artifact-inventory.json')
+            info['enrollment_artifacts_found'] = artifacts['found_count']
+            info['enrollment_backup_encrypted'] = artifacts['backup_encrypted']
         except BackupPasswordError as e:
             e.backup_dir = str(bdir)
             raise
