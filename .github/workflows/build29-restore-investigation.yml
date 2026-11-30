@@ -65,6 +65,7 @@ jobs:
       - name: Run Build 27 mocked tests
         run: python -m unittest discover -s build27-source/tests -v
       - name: Upload exact Build 27 source for review
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: KosherGuard-Build27-Source-Review
