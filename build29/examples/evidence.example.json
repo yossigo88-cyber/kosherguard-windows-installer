@@ -1,0 +1,7 @@
+{
+  "source": "example-only",
+  "is_supervised": true,
+  "is_mdm_removable": false,
+  "mdm_enrolled": true,
+  "evidence": ["replace with actual device-generated evidence"]
+}
