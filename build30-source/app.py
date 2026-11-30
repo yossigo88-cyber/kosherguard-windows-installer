@@ -505,13 +505,17 @@ if __name__=='__main__':
         gui.root.update()
         gui.lab()
         gui.root.update()
+        lab_visible='\\n'.join(gui.screen_text)
+        lab_required=['LAB: MDM install-shape tests (no erase)','C2 backup/restore experiment is disabled in this installer.']
+        missing=[x for x in lab_required if x not in lab_visible]
+        if missing: raise RuntimeError('Lab screen missing expected diagnostics/safety notice: '+', '.join(missing))
+        if 'C2: BACK UP' in lab_visible: raise RuntimeError('Unsafe C2 backup/restore action must not be visible')
         gui.mdm_package_screen()
         gui.root.update()
-        required=['LAB: MDM install-shape tests (no erase)','C2 backup/restore experiment is disabled in this installer.','KosherGuard MDM-only package','cannot grant Apple Automated Device Enrollment (ADE) authorization']
-        visible='\\n'.join(gui.screen_text)
-        missing=[x for x in required if x not in visible]
-        if missing: raise RuntimeError('Lab screen missing expected diagnostics/safety notice: '+', '.join(missing))
-        if 'C2: BACK UP' in visible: raise RuntimeError('Unsafe C2 backup/restore action must not be visible')
+        package_visible='\\n'.join(gui.screen_text)
+        package_required=['KosherGuard MDM-only package','cannot grant Apple Automated Device Enrollment (ADE) authorization']
+        missing=[x for x in package_required if x not in package_visible]
+        if missing: raise RuntimeError('MDM-only package screen missing expected safety notice: '+', '.join(missing))
         gui.reset_details()
         gui.root.update()
         gui.clear()
