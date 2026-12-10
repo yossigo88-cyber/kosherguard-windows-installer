@@ -12,7 +12,9 @@ import threading
 
 TITLE='KosherGuard Experimental Setup'
 STATUSES=('BLOCKED_BEFORE_ATTEMPT','UNCERTAIN_DO_NOT_REPEAT','REBOOT_AND_IDENTITY_OBSERVED')
-CODES=frozenset('''NOT_STARTED PATH_NOT_ABSOLUTE_OR_TRAVERSAL PATH_NOT_REAL_DIRECTORY
+CODES=frozenset('''FULL_FLOW_NOT_STARTED FULL_FLOW_PREVIOUS_ATTEMPT_DO_NOT_REPEAT
+ FULL_FLOW_SUPERVISION_STATE_CHANGED FULL_FLOW_DEVICE_CHANGED FULL_FLOW_SUPERVISION_REJECTED
+ FULL_FLOW_SUPERVISION_FAILED FULL_FLOW_HANDOFF_BLOCKED_AFTER_SUPERVISION RESTORE_CONSENT_DECLINED NOT_STARTED PATH_NOT_ABSOLUTE_OR_TRAVERSAL PATH_NOT_REAL_DIRECTORY
  DEVICE_IDENTIFIER_INVALID ENDPOINT_SYNTAX_REJECTED CLOUD_NOT_DICT DEVICE_NOT_SUPERVISED
  SUPERVISOR_CERTIFICATE_INVALID CONFIGURATION_SOURCE_INVALID MANDATORY_FLAG_INVALID
  UNREMOVABLE_FLAG_INVALID ORGANIZATION_IDENTITY_MISSING DEVICE_STATE_INVALID DEVICE_VALUES_INVALID
@@ -44,11 +46,14 @@ def encode_trial_report(data):
       'capture_is_recovery_backup':False,'status':'BLOCKED_BEFORE_ATTEMPT',
       'code':'UNKNOWN_TRIAL_STATE','capture_attempted':False,
       'selective_capture_validated':False,'device_mutation_may_have_occurred':True,
-      'status_normalization_fields':[]}
+      'supervision_readback_observed':False,'status_normalization_fields':[]}
     if data.get('status') in STATUSES:safe['status']=data['status']
     if type(data.get('code')) is str and data['code'] in CODES:safe['code']=data['code']
-    for key in ('capture_attempted','selective_capture_validated','device_mutation_may_have_occurred'):
+    for key in ('capture_attempted','selective_capture_validated','device_mutation_may_have_occurred','supervision_readback_observed'):
         if type(data.get(key)) is bool:safe[key]=data[key]
+    stages={'preflight','baseline','capture','validate_capture','stage','restore',
+      'restart_after_restore','supervision_readback','supervisor_authenticate'}
+    if data.get('supervision_stage') in stages:safe['supervision_stage']=data['supervision_stage']
     if data.get('status_normalization_fields')==['IsFullBackup']:
         safe['status_normalization_fields']=['IsFullBackup']
     return json.dumps(safe,sort_keys=True,indent=2)+'\n'
@@ -87,7 +92,7 @@ def gui():
     window.title(TITLE);window.geometry('820x700')
     tk.Label(window,text=TITLE,font=('',15,'bold')).pack(pady=8)
     tk.Label(window,text='UNVERIFIED EXPERIMENT — possible data loss or setup failure.\n'
-      'Only the already-supervised iPhone 8 on iOS 16.7.16 is permitted.\n'
+      'Full flow: UNSUPERVISED disposable iPhone 8 / iOS 16.7.16 → own supervision → MDM setup handoff.\n'
       'No device operation starts automatically. No enrollment or data-retention guarantee.',
       wraplength=780,fg='#a00000').pack(pady=8)
     derived=tk.BooleanVar(value=False)
@@ -141,7 +146,7 @@ def gui():
     def run_worker(kind,derive):
         try:
             if kind=='trial':
-                from experimental_setup import run_trial
+                from full_flow import run_full_trial as run_trial
                 from windows_launcher import quiet_native
                 with quiet_native():
                     result=asyncio.run(run_trial(local_config(derive),QueuedConsent(events)))
