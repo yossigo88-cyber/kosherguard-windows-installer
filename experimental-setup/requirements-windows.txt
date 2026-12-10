@@ -1,0 +1,3 @@
+# Direct pins only; transitive dependencies are not hash-locked.
+pymobiledevice3==11.70.0
+pyinstaller==6.17.0
