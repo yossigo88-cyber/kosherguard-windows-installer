@@ -1,45 +1,75 @@
-name: Windows test build
+name: Experimental supervised setup Windows build
 on:
-  push:
-    paths: ['*.zip', '.github/workflows/windows-build.yml']
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: experimental-setup
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Extract source
-        run: Get-ChildItem '*installer-source.zip' | Select-Object -First 1 | Expand-Archive -DestinationPath source
-      - name: Install free build dependencies
-        run: python -m pip install -r source/requirements.txt pyinstaller==6.17.0
-      - name: Run mocked safety tests
-        run: python -m unittest discover -s source/tests -v
-      - name: Build desktop exe
-        working-directory: source
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name KosherGuard-Setup --collect-all pymobiledevice3 --collect-all zeroconf --hidden-import usb_engine --hidden-import setup_engine app.py
-      - name: Run packaged native self test without USB
-        working-directory: source
-        shell: pwsh
+      - name: Install direct pinned dependencies
         run: |
-          $p = Start-Process -FilePath '.\dist\KosherGuard-Setup.exe' -ArgumentList '--self-test', 'self-test.json' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Executable exited with $($p.ExitCode)" }
-          if (!(Test-Path self-test.json)) { throw 'Self-test did not finish' }
-          $r = Get-Content self-test.json | ConvertFrom-Json
-          if ($r.passed -ne $true -or $r.usb_called -ne $false) { throw 'Self-test failed' }
-          Get-Content self-test.json
-          Copy-Item self-test.json dist/self-test.json
-          Copy-Item README.md dist/README.md
-          Get-FileHash dist/KosherGuard-Setup.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
-      - name: Publish test release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+          python -m pip --isolated install --disable-pip-version-check -r requirements-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          python -c "from importlib.metadata import version; assert version('pymobiledevice3')=='11.70.0'; assert version('pyinstaller')=='6.17.0'"
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency version mismatch' }
+      - name: Run offline tests, no phone access
         run: |
-          $tag = "test-build-${{ github.run_number }}"
-          gh release create $tag source/dist/KosherGuard-Setup.exe source/dist/self-test.json source/dist/README.md source/dist/SHA256.txt --title 'KosherGuard Windows spare-phone test build' --notes 'Unsigned Windows executable. Native packaged import/Tkinter self-test and mocked safety tests passed. No real iPhone tested. No filter-active or erase-proof claim. Read README before using a spare phone.' --prerelease
+          python -m unittest discover -s . -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'Offline tests failed' }
+          python windows_launcher.py --self-check
+          if ($LASTEXITCODE -ne 0) { throw 'Source static self-check failed' }
+      - name: Package experimental Windows application
+        run: |
+          $argsList = @('-m','PyInstaller','--clean','--noconfirm','--console','--onedir',
+            '--name','KosherGuard-Experimental-Setup','--collect-all','pymobiledevice3',
+            '--copy-metadata','pymobiledevice3','--exclude-module','pinned_restore_fixture',
+            '--exclude-module','tests','--exclude-module','test',
+            '--exclude-module','pymobiledevice3.tests','--exclude-module','pymobiledevice3.test')
+          Get-ChildItem -Filter 'test_*.py' -File | ForEach-Object {
+            $argsList += @('--exclude-module',$_.BaseName)
+          }
+          $argsList += 'windows_launcher.py'
+          python @argsList
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
+      - name: Static packaged self-check and artifact notes
+        run: |
+          $exe = '.\dist\KosherGuard-Experimental-Setup\KosherGuard-Experimental-Setup.exe'
+          if (!(Test-Path -LiteralPath $exe)) { throw 'Packaged EXE missing' }
+          $raw = & $exe --self-check
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged static self-check failed' }
+          $check = ($raw -join "`n") | ConvertFrom-Json
+          if ($check.status -ne 'not_run' -or $check.device_mutated -ne $false -or $check.installation_available -ne $false) {
+            throw 'Packaged startup flags invalid'
+          }
+          $raw | Set-Content -LiteralPath '.\dist\packaged-static-self-check.json' -Encoding UTF8
+          Copy-Item -LiteralPath README-EXPERIMENTAL.md -Destination '.\dist\README-EXPERIMENTAL.md'
+          [ordered]@{
+            source_commit = '${{ github.sha }}'
+            exe_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+            windows_packaging_command_passed = $true
+            static_packaged_selfcheck_passed = $true
+            gui_tested = $false
+            real_phone_tested = $false
+            restore_compatibility_proven = $false
+            enrollment_proven = $false
+            data_retention_proven = $false
+            installer_ready = $false
+            experimental_trial_only = $true
+          } | ConvertTo-Json | Set-Content -LiteralPath '.\dist\build-info.json' -Encoding UTF8
+      - name: Keep private downloadable test package, no release or deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: KosherGuard-Experimental-Setup-Windows-${{ github.run_number }}
+          path: experimental-setup/dist/
+          if-no-files-found: error
+          retention-days: 7
