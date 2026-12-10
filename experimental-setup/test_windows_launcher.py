@@ -106,6 +106,47 @@ class Tests(unittest.TestCase):
             self.assertTrue(out['reason_flags'][reason]);self.assertNotIn(PRIVATE,w.encode_report(out))
             self.assertEqual(b.device.closed,0)
 
+    def test_stage_reaches_complete_on_success(self):
+        self.assertEqual(self.run_check()['stage'],'complete')
+
+    def test_stage_identifies_blocked_step_and_stays_bounded(self):
+        out=asyncio.run(w.device_check(system=lambda:'Linux',dependency=lambda:None,backend_factory=lambda:None))
+        self.assertEqual(out['stage'],'platform')
+        out=asyncio.run(w.device_check(system=lambda:'Windows',dependency=lambda:'dependency_missing',backend_factory=lambda:None))
+        self.assertEqual(out['stage'],'dependency')
+        b=Backend();b.device.paired=False
+        self.assertEqual(self.run_check(b)['stage'],'connect')
+        out=json.loads(w.encode_report({'stage':PRIVATE}))
+        self.assertEqual(out['stage'],'not_started')
+
+    def test_usb_service_failure_named_without_message(self):
+        for exc in [ConnectionRefusedError(PRIVATE),ConnectionResetError(PRIVATE)]:
+            b=Backend();b.failure=exc;out=self.run_check(b)
+            self.assertEqual(out['stage'],'usb_discovery')
+            self.assertTrue(out['reason_flags']['usb_service_unavailable'])
+            self.assertNotIn(PRIVATE,w.encode_report(out))
+
+    def test_identity_stop_code_and_import_failure_flags(self):
+        from selective_device import Stop
+        b=Backend();b.failure=Stop('DEVICE_IDENTITY_INVALID');out=self.run_check(b)
+        self.assertEqual(out['stage'],'usb_discovery')
+        self.assertTrue(out['reason_flags']['device_identity_invalid'])
+        b=Backend();b.failure=ModuleNotFoundError(PRIVATE);out=self.run_check(b)
+        self.assertTrue(out['reason_flags']['dependency_missing'])
+        self.assertNotIn(PRIVATE,w.encode_report(out))
+
+    def test_connect_and_state_failures_keep_stage(self):
+        b=Backend()
+        async def bad_connect(serial):raise RuntimeError(PRIVATE)
+        b.connect=bad_connect;out=self.run_check(b)
+        self.assertEqual(out['stage'],'connect')
+        self.assertTrue(out['reason_flags']['unknown_state'])
+        b=Backend()
+        async def bad_state(device):raise RuntimeError(PRIVATE)
+        b.state=bad_state;out=self.run_check(b)
+        self.assertEqual(out['stage'],'state_query')
+        self.assertEqual(b.device.closed,1)
+
     def test_cleanup_failure_not_retried(self):
         b=Backend();b.device.fail_close=True
         self.assertTrue(self.run_check(b)['reason_flags']['cleanup_failed'])

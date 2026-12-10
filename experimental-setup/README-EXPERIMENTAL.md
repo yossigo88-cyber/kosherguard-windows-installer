@@ -36,6 +36,8 @@ The audited transport requires exactly one matching restore request and returned
 
 Only bounded state/reason fields are exported, without device serial/UDID, certificates, organization identifiers, arbitrary exception strings or enrollment secrets. Reports never claim proven enrollment/data retention/removal. Save is explicit and refuses to overwrite existing files. Original capture data remains local and may contain private device metadata; do not post it publicly.
 
+The read-only check report includes a bounded `stage` field (`platform`, `dependency`, `usb_discovery`, `connect`, `state_query` or `complete`) naming the step a blocked check reached, plus two added bounded reason flags: `usb_service_unavailable` (the Windows USB/Apple device service or usbmux connection failed) and `device_identity_invalid`. A blocked trial similarly reports one of `DEVICE_PREFLIGHT_USB_REJECTED`, `DEVICE_PREFLIGHT_CONNECT_REJECTED` or `DEVICE_PREFLIGHT_STATE_REJECTED`. These identify the failing stage only; they add no device data to any report.
+
 ## Source check performed
 
 142 offline tests passed in the source-development environment before creation of this package. This is not a Windows or device-test result. See TEST-RESULTS.txt for the actual run.

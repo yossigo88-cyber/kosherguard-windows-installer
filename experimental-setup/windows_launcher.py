@@ -23,21 +23,37 @@ MODELS=frozenset(('iPhone10,1','iPhone10,4'))
 IOS='16.7.16'
 REASONS=('windows_required','dependency_missing','dependency_version_mismatch',
  'usb_count_invalid','not_paired','model_unsupported','ios_unsupported',
- 'supervision_required','unknown_state','check_timed_out','cleanup_failed')
+ 'supervision_required','unknown_state','check_timed_out','cleanup_failed',
+ 'usb_service_unavailable','device_identity_invalid')
+# Bounded startup stage: identifies which step a blocked check reached.
+STAGES=('not_started','platform','dependency','usb_discovery','connect','state_query','complete')
 ERROR_CODES={'NotPairedError':'not_paired','InvalidHostIDError':'not_paired',
  'PairingDialogResponsePendingError':'not_paired',
  'NoDeviceConnectedError':'usb_count_invalid','DeviceNotFoundError':'usb_count_invalid',
- 'MultipleDevicesError':'usb_count_invalid','MultipleDevicesFoundError':'usb_count_invalid'}
+ 'MultipleDevicesError':'usb_count_invalid','MultipleDevicesFoundError':'usb_count_invalid',
+ 'ConnectionRefusedError':'usb_service_unavailable',
+ 'ConnectionAbortedError':'usb_service_unavailable',
+ 'ConnectionResetError':'usb_service_unavailable',
+ 'MuxException':'usb_service_unavailable','MuxError':'usb_service_unavailable',
+ 'MuxVersionError':'usb_service_unavailable','BadDevError':'usb_service_unavailable',
+ 'ConnectionFailedError':'usb_service_unavailable',
+ 'ConnectionFailedToServiceError':'usb_service_unavailable',
+ 'StartServiceError':'usb_service_unavailable',
+ 'NoServiceConnectedError':'usb_service_unavailable',
+ 'ModuleNotFoundError':'dependency_missing','ImportError':'dependency_missing'}
 NATIVE_STOP_CODES={'WINDOWS_REQUIRED':'windows_required',
  'EXACT_DEPENDENCY_REQUIRED':'dependency_version_mismatch',
  'EXACTLY_ONE_USB_REQUIRED':'usb_count_invalid',
+ 'DEVICE_IDENTITY_INVALID':'device_identity_invalid',
+ 'DEVICE_IDENTITY_CHANGED':'device_identity_invalid',
  'MODEL_OR_IOS_UNSUPPORTED':'unknown_state'}
 
 
 def report(mode='self_check'):
     return {'schema_version':1,'product':TITLE,'mode':mode,'status':'not_run',
       'installation_available':False,'device_mutated':False,'enrollment_proven':False,
-      'data_retention_proven':False,'model':'unknown','ios':'unknown','supervised':None,
+      'data_retention_proven':False,'stage':'not_started',
+      'model':'unknown','ios':'unknown','supervised':None,
       'paired':None,'profile_count':None,'reason_flags':{k:False for k in REASONS}}
 
 
@@ -46,7 +62,7 @@ def encode_report(data):
     for key,choices in {'mode':('self_check','check_device'),
       'status':('not_run','blocked','read_only_check_complete'),
       'model':('unknown','unsupported',*sorted(MODELS)),
-      'ios':('unknown','unsupported',IOS)}.items():
+      'ios':('unknown','unsupported',IOS),'stage':STAGES}.items():
         value=data.get(key)
         if type(value) is str and value in choices:safe[key]=value
     for key in ('supervised','paired'):
@@ -130,12 +146,15 @@ def inspect_state(out,state):
 async def device_check(*,backend_factory=native_factory,
                        system=platform.system,dependency=dependency_check):
     out=report('check_device');out['status']='blocked';device=None
+    out['stage']='platform'
     try:
         if system()!='Windows':
             out['reason_flags']['windows_required']=True;return out
+        out['stage']='dependency'
         problem=dependency()
         if problem is not None:
             out['reason_flags'][problem if problem in REASONS else 'unknown_state']=True;return out
+        out['stage']='usb_discovery'
         with quiet_native():
             try:
                 backend=backend_factory()
@@ -143,13 +162,16 @@ async def device_check(*,backend_factory=native_factory,
                 if type(serial) is not str or not serial:
                     out['reason_flags']['unknown_state']=True
                 else:
+                    out['stage']='connect'
                     device=await asyncio.wait_for(resolved(backend.connect(serial)),20)
                     paired=getattr(device,'paired',None)
                     if type(paired) is bool:out['paired']=paired
                     if device is None or paired is not True:
                         out['reason_flags']['not_paired']=True
                     else:
+                        out['stage']='state_query'
                         inspect_state(out,await asyncio.wait_for(resolved(backend.state(device)),30))
+                        out['stage']='complete'
             except asyncio.TimeoutError:
                 out['reason_flags']['check_timed_out']=True
             except Exception as exc:

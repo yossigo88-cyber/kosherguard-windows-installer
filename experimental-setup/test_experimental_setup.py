@@ -201,6 +201,26 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             return await setup.runner_bridge(**kwargs)
         result=await self.run_case(run_handoff=tamper)
         self.assertEqual(result['status'],'BLOCKED_BEFORE_ATTEMPT');self.assertNotIn('restore_setup_stage',self.backend.events)
+    async def test_preflight_usb_failure_stage_code(self):
+        async def bad(serial=None):raise RuntimeError('PRIVATE-USB')
+        self.backend.usb=bad;result=await self.run_case()
+        self.assertEqual(result['status'],'BLOCKED_BEFORE_ATTEMPT')
+        self.assertEqual(result['code'],'DEVICE_PREFLIGHT_USB_REJECTED')
+        self.assertNotIn('PRIVATE',repr(result));self.assertEqual(self.backend.capture_count,0)
+    async def test_preflight_connect_failure_stage_code(self):
+        async def bad(serial):raise RuntimeError('PRIVATE-CONNECT')
+        self.backend.connect=bad;result=await self.run_case()
+        self.assertEqual(result['status'],'BLOCKED_BEFORE_ATTEMPT')
+        self.assertEqual(result['code'],'DEVICE_PREFLIGHT_CONNECT_REJECTED')
+        self.assertNotIn('PRIVATE',repr(result))
+        self.assertEqual(list(self.guard.rglob(stage.CAPTURE_MARKER)),[])
+    async def test_preflight_state_failure_stage_code_and_closed(self):
+        async def bad(device):raise RuntimeError('PRIVATE-STATE')
+        self.backend.state=bad;result=await self.run_case()
+        self.assertEqual(result['status'],'BLOCKED_BEFORE_ATTEMPT')
+        self.assertEqual(result['code'],'DEVICE_PREFLIGHT_STATE_REJECTED')
+        self.assertNotIn('PRIVATE',repr(result))
+        self.assertTrue(all(d.closed==1 for d in self.backend.devices))
     async def test_guard_not_in_disposable_workspace(self):
         inner=self.work/'guards';inner.mkdir();self.config=setup.Config(self.work,inner,True)
         result=await self.run_case();self.assertEqual(result['code'],'GUARD_MUST_BE_OUTSIDE_WORKSPACE')

@@ -111,15 +111,18 @@ async def run_trial(config,ui,*,make_runtime=runtime_factory,run_handoff=runner_
         check_endpoint(config.endpoint,config.known_mdm_urls)
         work=real_directory(config.work_root);base=real_directory(config.guard_base)
         require(not base.is_relative_to(work) and not work.is_relative_to(base),'GUARD_MUST_BE_OUTSIDE_WORKSPACE')
-        phase='DEVICE_PREFLIGHT'
+        # Stage-bounded preflight: USB discovery, connection, then state query.
+        phase='DEVICE_PREFLIGHT_USB'
         prep=make_runtime(None)
         serial=safe_serial(await prep.usb(None))
         guard=guard_for(base,serial)
         require(not marked(),'RESTORE_ALREADY_ATTEMPTED_DO_NOT_REPEAT')
         require(not os.path.lexists(guard/CAPTURE_MARKER),'CAPTURE_ALREADY_ATTEMPTED_MANUAL_REVIEW')
+        phase='DEVICE_PREFLIGHT_CONNECT'
         device=await prep.connect(serial)
         require(getattr(device,'paired',None) is True,'DEVICE_NOT_ALREADY_PAIRED')
         require(getattr(device,'udid',None)==serial,'CONNECTION_IDENTITY_MISMATCH')
+        phase='DEVICE_PREFLIGHT_STATE'
         before=checked_state(await prep.state(device),serial)
         require(await prep.encryption_enabled(device) is False,'DEVICE_BACKUP_ENCRYPTION_ENABLED_OR_UNKNOWN')
         phase='CAPTURE_CONSENT'
@@ -168,7 +171,10 @@ async def run_trial(config,ui,*,make_runtime=runtime_factory,run_handoff=runner_
     except Exception:
         report['status']='UNCERTAIN_DO_NOT_REPEAT' if marked() else 'BLOCKED_BEFORE_ATTEMPT'
         report['code']={
-          'PREFLIGHT':'PREFLIGHT_REJECTED','DEVICE_PREFLIGHT':'DEVICE_PREFLIGHT_REJECTED',
+          'PREFLIGHT':'PREFLIGHT_REJECTED',
+          'DEVICE_PREFLIGHT_USB':'DEVICE_PREFLIGHT_USB_REJECTED',
+          'DEVICE_PREFLIGHT_CONNECT':'DEVICE_PREFLIGHT_CONNECT_REJECTED',
+          'DEVICE_PREFLIGHT_STATE':'DEVICE_PREFLIGHT_STATE_REJECTED',
           'CAPTURE_CONSENT':'CAPTURE_CONSENT_FAILED','CAPTURE':'CAPTURE_UNCERTAIN_NO_AUTOMATIC_RETRY',
           'STAGE':'STAGE_REJECTED','PREPARATION_CLOSE':'PREPARATION_CLOSE_FAILED','HANDOFF':'HANDOFF_FAILED'}[phase]
     finally:

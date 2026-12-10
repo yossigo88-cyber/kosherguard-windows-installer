@@ -31,6 +31,11 @@ class Tests(unittest.TestCase):
           'capture_attempted':True,'device_mutation_may_have_occurred':True})
         data=json.loads(text);self.assertEqual(data['code'],'HANDOFF_FAILED')
         self.assertEqual(data['status_normalization_fields'],['IsFullBackup'])
+    def test_preflight_stage_codes_bounded(self):
+        for code in ['DEVICE_PREFLIGHT_USB_REJECTED','DEVICE_PREFLIGHT_CONNECT_REJECTED',
+                     'DEVICE_PREFLIGHT_STATE_REJECTED']:
+            data=json.loads(trial_ui.encode_trial_report({'status':'BLOCKED_BEFORE_ATTEMPT','code':code}))
+            self.assertEqual(data['code'],code)
     def test_gui_default_delegates_to_trial_gui_without_native(self):
         with patch.object(trial_ui,'gui',return_value=0) as gui,patch('selective_device.Native',side_effect=AssertionError('native')):
             self.assertEqual(windows_launcher.gui(),0);gui.assert_called_once()
