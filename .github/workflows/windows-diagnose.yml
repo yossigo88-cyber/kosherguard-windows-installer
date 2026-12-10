@@ -1,6 +1,7 @@
 name: TEMPORARY Windows test failure diagnostic
 on:
-  workflow_dispatch:
+  push:
+    branches: [experimental/setup-trial-20261209]
 permissions:
   contents: read
 jobs:
