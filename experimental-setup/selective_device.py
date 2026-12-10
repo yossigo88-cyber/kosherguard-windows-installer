@@ -76,7 +76,10 @@ def validate_selective(folder, serial, *, expected_cloud=None):
         need(target[2] == expected_cloud, 'CLOUD_CAPTURE_OR_STAGING_CHANGED')
     # No unmanifested files or alternate payload locations may be sent to the phone.
     file_set = {p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file()}
-    payload = base.payload_path(folder, base.FILE_ID).relative_to(folder).as_posix()
+    # payload_path resolves its backup root, which expands 8.3 short-name path
+    # components on Windows; resolve the folder here too so both sides of the
+    # comparison share one path form. Security checks above keep the given form.
+    payload = base.payload_path(folder, base.FILE_ID).relative_to(Path(folder).resolve()).as_posix()
     need(file_set == set(base.META) | {payload}, 'SELECTIVE_EXTRA_FILES')
     for p in folder.rglob('*'):
         need(not p.is_symlink() and not (hasattr(p, 'is_junction') and p.is_junction()), 'LINKED_PATH')

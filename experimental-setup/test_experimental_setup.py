@@ -3,6 +3,7 @@ NativeRuntime routing and one-attempt runner; backend I/O is explicitly fake.
 No actual Windows/native dependency/device/restore/enrollment acceptance tested.
 """
 import asyncio
+import contextlib
 import copy
 import hashlib
 from pathlib import Path
@@ -42,9 +43,12 @@ def write_capture(root,*,keybag=True,cloud=None):
     archive={'$archiver':'NSKeyedArchiver','$version':100000,'$top':{'root':plistlib.UID(1)},
       '$objects':['$null',{'$class':plistlib.UID(2),'Mode':stat.S_IFREG|0o644,'Size':len(raw),
         'Digest':hashlib.sha1(raw).digest()},{'$classname':'MBFile','$classes':['MBFile','NSObject']}]}
-    with sqlite3.connect(folder/'Manifest.db') as db:
-        db.execute('CREATE TABLE Files(fileID TEXT,domain TEXT,relativePath TEXT,flags INTEGER,file BLOB)')
-        db.execute('INSERT INTO Files VALUES(?,?,?,?,?)',(fmt.FILE_ID,fmt.DOMAIN,fmt.RELATIVE,1,plistlib.dumps(archive,fmt=plistlib.FMT_BINARY)))
+    # The sqlite3 context manager commits but never closes; an open connection
+    # holds a Windows file lock that blocks temporary-directory cleanup.
+    with contextlib.closing(sqlite3.connect(folder/'Manifest.db')) as db:
+        with db:
+            db.execute('CREATE TABLE Files(fileID TEXT,domain TEXT,relativePath TEXT,flags INTEGER,file BLOB)')
+            db.execute('INSERT INTO Files VALUES(?,?,?,?,?)',(fmt.FILE_ID,fmt.DOMAIN,fmt.RELATIVE,1,plistlib.dumps(archive,fmt=plistlib.FMT_BINARY)))
     shard=folder/fmt.FILE_ID[:2];shard.mkdir();(shard/fmt.FILE_ID).write_bytes(raw)
     return folder
 
